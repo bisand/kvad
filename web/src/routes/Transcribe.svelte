@@ -5,6 +5,7 @@
   import { transcribe, LANGUAGES, clock } from "../lib/transcribe.svelte.js";
   import { live } from "../lib/live.svelte.js";
   import { models, humanBytes } from "../lib/models.svelte.js";
+  import Suggested from "../lib/components/Suggested.svelte";
   import { navigate } from "../lib/router.svelte.js";
   import Icon from "../lib/components/Icon.svelte";
 
@@ -85,12 +86,12 @@
     <div role="alert" class="alert">
       <Icon path={WARN} />
       <span>
-        There is no Whisper on this machine. Pull one on the
-        <a href="/models" class="link" onclick={(e) => navigate(e, "/models")}>Models page</a> —
-        <code>openai/whisper-tiny</code> is 150 MB, and <code>NbAiLab/nb-whisper-small</code> knows Norwegian.
+        There is no Whisper on this machine. Pull one of those suggested below, or find
+        another on the <a href="/models" class="link" onclick={(e) => navigate(e, "/models")}>Models page</a>.
       </span>
     </div>
   {/if}
+  <Suggested kind="speech" open={models.listing && t.choices.length === 0} />
 
   <div role="tablist" class="tabs tabs-box w-fit">
     <button role="tab" class="tab" class:tab-active={t.mode === "file"} disabled={busy} onclick={() => (t.mode = "file")}>

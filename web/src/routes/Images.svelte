@@ -3,6 +3,7 @@
   // has, the picture to start from if there is one, and every picture kept.
   import { images, SIZES } from "../lib/images.svelte.js";
   import { models } from "../lib/models.svelte.js";
+  import Suggested from "../lib/components/Suggested.svelte";
   import { navigate } from "../lib/router.svelte.js";
   import Icon from "../lib/components/Icon.svelte";
   import Loras from "../lib/components/Loras.svelte";
@@ -42,12 +43,12 @@
     <div role="alert" class="alert">
       <Icon path={WARN} />
       <span>
-        There is no image model on this machine. Pull one on the
-        <a href="/models" class="link" onclick={(e) => navigate(e, "/models")}>Models page</a> —
-        <code>stabilityai/stable-diffusion-xl-base-1.0</code> is about 7 GB.
+        There is no image model on this machine. Pull one of those suggested below, or find
+        another on the <a href="/models" class="link" onclick={(e) => navigate(e, "/models")}>Models page</a>.
       </span>
     </div>
   {/if}
+  <Suggested kind="image" open={models.listing && im.choices.length === 0} />
 
   <div class="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
     <!-- What to make. -->

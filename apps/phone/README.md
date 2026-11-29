@@ -119,10 +119,11 @@ device as they are in the simulator.
 A paid Apple Developer Program team, not a Personal Team, and once, on
 [App Store Connect](https://appstoreconnect.apple.com): Apps, +, New App,
 iOS, the bundle id `eu.kvad.phone`. Then an archive, with the release
-build of the core:
+build of the core, kvad's version from the root `Cargo.toml`, and the time
+as the build number, which each upload needs a new one of:
 
 ```bash
-cd apps/phone/ios && xcodegen generate && xcodebuild -project Kvad.xcodeproj -scheme Kvad -configuration Release -destination 'generic/platform=iOS' -archivePath ../target/Kvad.xcarchive -allowProvisioningUpdates archive
+cd apps/phone/ios && xcodegen generate && xcodebuild -project Kvad.xcodeproj -scheme Kvad -configuration Release -destination 'generic/platform=iOS' -archivePath ../target/Kvad.xcarchive -allowProvisioningUpdates MARKETING_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../../Cargo.toml | head -1) CURRENT_PROJECT_VERSION=$(date +%Y%m%d.%H%M) archive
 ```
 
 ```bash
@@ -130,9 +131,7 @@ open apps/phone/target/Kvad.xcarchive
 ```
 
 That opens it in Xcode's Organizer: Distribute App, TestFlight & App Store,
-which signs it for distribution and uploads it. Each upload needs a build
-number of its own, `CURRENT_PROJECT_VERSION` in `project.yml`, and the
-version people see is `MARKETING_VERSION`. App Store Connect asks once about
+which signs it for distribution and uploads it. App Store Connect asks about
 encryption: the app uses TLS and QUIC (rustls) for its own connections, and
 nothing else.
 

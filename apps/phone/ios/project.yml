@@ -11,6 +11,8 @@ settings:
   # The build phase runs cargo, which reads and writes outside the sandbox
   # Xcode gives scripts.
   ENABLE_USER_SCRIPT_SANDBOXING: NO
+  # For builds from Xcode. A TestFlight archive is given kvad's version from
+  # the root Cargo.toml and a build number of its own (../README.md).
   MARKETING_VERSION: "0.1.0"
   CURRENT_PROJECT_VERSION: "1"
   SWIFT_VERSION: "6.0"
@@ -47,6 +49,9 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: Kvad
+        # The build settings, not XcodeGen's own 1.0 and 1.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # kvad:// links open in the app: the Camera's QR scanner shows one
         # from `kvad remote pair` as a button. The app only fills in the
         # Server field with it; pairing waits for Connect. The app's own

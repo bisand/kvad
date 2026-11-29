@@ -1133,6 +1133,26 @@ pub const COMMANDS: &[Command] = &[
         examples: &["kvad api", "kvad api /api/health", "kvad api post /api/keys '{\"name\": \"ci\"}'"],
     },
     Command {
+        name: "mcp",
+        group: Group::Cli,
+        args: "",
+        about: "a connector for Claude Code and the Claude app, to transcribe",
+        server: true,
+        routed: true,
+        words: &[],
+        subs: &[],
+        flags: &[],
+        usage: None,
+        notes: "Speaks the Model Context Protocol on stdin and stdout, for a client to start,\n\
+                not for a terminal. Its one tool, transcribe, sends a recording to the server's\n\
+                Whisper and hands back the text, with who said what when asked. Add it once:\n\n\
+                \x20   claude mcp add --scope user kvad -- kvad mcp\n\n\
+                or, in the Claude app's claude_desktop_config.json, under \"mcpServers\", with\n\
+                the path `which kvad` prints:\n\n\
+                \x20   \"kvad\": { \"command\": \"/Users/you/.local/bin/kvad\", \"args\": [\"mcp\"] }",
+        examples: &["claude mcp add --scope user kvad -- kvad mcp"],
+    },
+    Command {
         name: "completions",
         group: Group::Cli,
         args: "[install|uninstall|status|SHELL]",

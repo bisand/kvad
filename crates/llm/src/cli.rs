@@ -30,6 +30,7 @@ pub mod api;
 pub mod cluster;
 pub mod complete;
 pub mod help;
+pub mod mcp;
 pub mod models;
 pub mod out;
 pub mod remote;
@@ -78,6 +79,7 @@ pub fn remote_only(command: &str) -> bool {
             | "keys"
             | "devices"
             | "api"
+            | "mcp"
     )
 }
 
@@ -145,6 +147,7 @@ pub fn remote(remote: &Remote, args: &Args) -> Res<()> {
         "keys" => api::keys(remote, args),
         "devices" => remote::devices(remote, args),
         "api" => api::raw(remote, args),
+        "mcp" => mcp::serve(remote),
         other => help::unknown_command(other),
     }
 }

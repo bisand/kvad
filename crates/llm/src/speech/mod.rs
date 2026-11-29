@@ -201,6 +201,25 @@ pub fn is_whisper(repo: &str) -> bool {
     crate::weights::local_file(repo, "config.json").is_some_and(|c| whisper::Config::is_whisper(&c))
 }
 
+/// Whether `repo` is a Whisper, fetching its `config.json` when the disk
+/// does not have it: what a load asks, because a first load of a Whisper not
+/// pulled yet has nothing on the disk to tell it from a language model.
+///
+/// A GGUF or a one-file checkpoint is never one, and is not asked about.
+pub fn is_whisper_fetching(repo: &str, watch: &Watcher) -> bool {
+    is_whisper_by(repo, || fetch_file(repo, "config.json", watch))
+}
+
+/// [`is_whisper_fetching`], with the fetch handed in, so a test can tell
+/// whether it was asked.
+fn is_whisper_by(repo: &str, fetch: impl FnOnce() -> Res<PathBuf>) -> bool {
+    if is_whisper(repo) {
+        return true;
+    }
+    let other = crate::weights::local_dir(repo).is_some() || crate::gguf::split(repo).is_some() || crate::checkpoint::split(repo).is_some() || !repo.contains('/');
+    !other && fetch().is_ok_and(|c| whisper::Config::is_whisper(&c))
+}
+
 /// The files a Whisper is loaded from: its config, tokenizer and weights,
 /// and the generation config where the repo has one.
 pub struct Files {
@@ -294,6 +313,30 @@ impl Transcriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Whisper not on the disk yet is a Whisper: its config is fetched and
+    /// read, rather than the repo going to the language-model loader, which
+    /// refused `whisper` as an architecture on every first load. The fetch is
+    /// handed in, so nothing is downloaded.
+    #[test]
+    fn a_whisper_not_pulled_yet_is_known_by_its_fetched_config() {
+        let dir = std::env::temp_dir().join(format!("kvad-whisper-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let whisper = dir.join("whisper.json");
+        let llama = dir.join("llama.json");
+        std::fs::write(&whisper, r#"{"model_type": "whisper"}"#).unwrap();
+        std::fs::write(&llama, r#"{"model_type": "llama"}"#).unwrap();
+        let repo = "nobody/not-pulled-whisper-9f3c";
+        assert!(!is_whisper(repo), "the disk alone cannot say");
+        assert!(is_whisper_by(repo, || Ok(whisper.clone())));
+        assert!(!is_whisper_by(repo, || Ok(llama.clone())));
+        assert!(!is_whisper_by(repo, || Err("offline".into())));
+        // Names that are never a Whisper are not asked about.
+        for other in ["somebody/a-gguf:Q8_0", "somebody/a-checkpoint:one.safetensors", "gpt2"] {
+            assert!(!is_whisper_by(other, || panic!("fetched a config for {other}")));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Against `scripts/whisper-fixtures.py`: transformers' own numbers for
     /// one WAV, stage by stage ([`reference`]), on the CPU at f32.

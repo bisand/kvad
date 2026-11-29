@@ -139,7 +139,7 @@ pub fn loader() -> Loader {
             }
             // A Whisper runs on either, by one decoding loop
             // (`kvad::speech::Model`).
-            if kvad::speech::is_whisper(repo) {
+            if kvad::speech::is_whisper_fetching(repo, watch) {
                 return match backend {
                     Backend::Cpu(_) => cpu(repo, backend, progress, watch),
                     Backend::Gpu(mode) => gpu::listen(repo, mode, progress, watch),
@@ -173,9 +173,12 @@ pub fn loader() -> Loader {
     #[cfg(not(feature = "gpu"))]
     {
         let mut cpu = kvad::service::cpu_loader();
-        Box::new(move |repo, backend, progress, watch| match across(repo, backend, progress, watch) {
-            Some(loaded) => loaded,
-            None => cpu(repo, backend, progress, watch),
+        Box::new(move |repo, backend, progress, watch| match kvad::speech::is_whisper_fetching(repo, watch) {
+            true => cpu(repo, backend, progress, watch),
+            false => match across(repo, backend, progress, watch) {
+                Some(loaded) => loaded,
+                None => cpu(repo, backend, progress, watch),
+            },
         })
     }
 }

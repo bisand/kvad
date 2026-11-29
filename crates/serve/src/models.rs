@@ -427,15 +427,27 @@ pub fn default_backend(repo: Option<&str>) -> String {
     if let Some(p) = pipeline {
         return crate::engine::id_of(crate::engine::preferred_pipeline(&p));
     }
-    backend_for(repo, hub::remote_arch)
+    backend_for(repo, hub::remote_model_type)
 }
 
-/// [`default_backend`], with the Hub lookup handed in.
+/// [`default_backend`], with the Hub lookup handed in: the `model_type` the
+/// Hub says a repo not here is.
 ///
-/// Only so the tests can have both of its answers without a network.
-fn backend_for(repo: Option<&str>, ask: impl FnOnce(&str) -> Option<kvad::model::Arch>) -> String {
+/// Only so the tests can have its answers without a network.
+fn backend_for(repo: Option<&str>, ask: impl FnOnce(&str) -> Option<String>) -> String {
     let local = repo.and_then(|r| hub::find_local(r).or_else(|| hub::find_trained(r)));
-    let preferred = crate::engine::preferred(known_about(repo, local.as_ref(), ask));
+    // A Whisper not pulled yet has no architecture, and is not unknown: it
+    // gets what a Whisper gets, not the backend that loads anything.
+    let mut whisper = false;
+    let what = known_about(repo, local.as_ref(), |r| {
+        let model_type = ask(r)?;
+        whisper = model_type == "whisper";
+        kvad::model::Arch::from_model_type(&model_type)
+    });
+    if whisper {
+        return crate::engine::id_of(crate::engine::preferred_pipeline(kvad::speech::PIPELINE));
+    }
+    let preferred = crate::engine::preferred(what);
     let packed = local.as_ref().is_some_and(packed);
     let usable = kvad::machine::usable_memory_cached();
     crate::engine::id_of(fitted(preferred, local.as_ref(), packed, usable))
@@ -1113,8 +1125,15 @@ mod tests {
         // Not downloaded, and the Hub knows what it is, which is enough to
         // choose properly rather than conservatively.
         assert_eq!(
-            backend_for(Some("somebody/a-llama"), |_| Some(llama)),
+            backend_for(Some("somebody/a-llama"), |_| Some("llama".into())),
             crate::engine::id_of(crate::engine::preferred(For::This(llama))),
+        );
+
+        // A Whisper not pulled yet: no architecture, but not unknown either.
+        // It was given `cpu-q8` and then loaded as a language model.
+        assert_eq!(
+            backend_for(Some("somebody/a-whisper"), |_| Some("whisper".into())),
+            crate::engine::id_of(crate::engine::preferred_pipeline(kvad::speech::PIPELINE)),
         );
 
         assert!(matches!(

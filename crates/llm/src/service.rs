@@ -353,12 +353,12 @@ pub fn cpu_loader() -> Loader {
     Box::new(|repo, backend, progress, watch| match backend {
         _ if crate::dit::is_one(repo) => Ok(Model::Image(Box::new(crate::dit::Drawer::load(repo, progress)?))),
         _ if crate::dit::is_clips(repo) => Ok(Model::Video(Box::new(crate::dit::Filmer::load(repo, progress)?))),
-        Backend::Cpu(precision) if crate::speech::is_whisper(repo) => {
+        Backend::Cpu(precision) if crate::speech::is_whisper_fetching(repo, watch) => {
             Ok(Model::Speech(Box::new(crate::speech::Transcriber::load(repo, precision, progress, watch)?)))
         }
         // Before the GPU's refusal below, which would not say that a CPU
         // backend is there for it.
-        Backend::Gpu(_) if crate::speech::is_whisper(repo) => Err(WHISPER_ON_CPU.into()),
+        Backend::Gpu(_) if crate::speech::is_whisper_fetching(repo, watch) => Err(WHISPER_ON_CPU.into()),
         Backend::Cpu(precision) => Llm::load_watched(repo, precision, progress, watch).map(Model::from),
         Backend::Gpu(_) => {
             Err("this build has no GPU backend; pick a CPU precision instead".into())

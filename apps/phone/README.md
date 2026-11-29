@@ -114,6 +114,32 @@ unlocked" means what it says. The Keychain entitlement that `project.yml`
 asks for is in the signature `build.sh` makes, so pairings are kept on the
 device as they are in the simulator.
 
+## On TestFlight
+
+A paid Apple Developer Program team, not a Personal Team, and once, on
+[App Store Connect](https://appstoreconnect.apple.com): Apps, +, New App,
+iOS, the bundle id `eu.kvad.phone`. Then an archive, with the release
+build of the core, kvad's version from the root `Cargo.toml`, and the time
+as the build number, which each upload needs a new one of:
+
+```bash
+cd apps/phone/ios && xcodegen generate && xcodebuild -project Kvad.xcodeproj -scheme Kvad -configuration Release -destination 'generic/platform=iOS' -archivePath ../target/Kvad.xcarchive -allowProvisioningUpdates MARKETING_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../../Cargo.toml | head -1) CURRENT_PROJECT_VERSION=$(date +%Y%m%d.%H%M) archive
+```
+
+```bash
+open apps/phone/target/Kvad.xcarchive
+```
+
+That opens it in Xcode's Organizer: Distribute App, TestFlight & App Store,
+which signs it for distribution and uploads it. App Store Connect asks about
+encryption: the app uses TLS and QUIC (rustls) for its own connections, and
+nothing else.
+
+`Kvad/PrivacyInfo.xcprivacy` is the privacy manifest App Store Connect
+checks for: no tracking, no data collected (what the app sends goes to the
+owner's own kvad-serve), and the one API Apple asks a reason for, `fstat`
+on files in the app's container.
+
 ## From anywhere, through the tunnel
 
 On the Mac, with `[remote]` on in kvad-serve's `kvad.toml`:

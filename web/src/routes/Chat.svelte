@@ -1,6 +1,7 @@
 <script>
   import { chat, describeStats, DEFAULTS } from "../lib/chat.svelte.js";
   import { models } from "../lib/models.svelte.js";
+  import Suggested from "../lib/components/Suggested.svelte";
   import { api } from "../lib/api.js";
   import { navigate } from "../lib/router.svelte.js";
   import Icon from "../lib/components/Icon.svelte";
@@ -227,6 +228,10 @@
         <p class="py-12 text-center text-sm opacity-50">
           {chat.current ? "Say something." : "Start a conversation."}
         </p>
+        <!-- Open when there is nothing on this machine to talk to. -->
+        <div class="mx-auto max-w-xl">
+          <Suggested kind="chat" open={models.listing && !models.all.some((m) => m.kind === "chat")} />
+        </div>
       {/if}
     </div>
 

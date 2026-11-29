@@ -219,6 +219,18 @@ impl Nemotron {
         Nemotron::load(config, &[weights], precision)
     }
 
+    /// Fetch the model's two files for a pull, without loading it: whether
+    /// `repo` was a diarizer. A language model's pull would ask for a
+    /// `tokenizer.json`, which a diarizer has none of.
+    pub fn pull(repo: &str, watch: &crate::weights::Watcher) -> Res<bool> {
+        let Ok(config) = crate::weights::fetch_file(repo, "config.json", watch) else { return Ok(false) };
+        if Config::from_json(&crate::weights::read_json(&config)?).is_err() {
+            return Ok(false);
+        }
+        crate::weights::fetch_file(repo, "model.safetensors", watch)?;
+        Ok(true)
+    }
+
     /// From the cache only, as a server loads: `None` when it is not there.
     pub fn cached(repo: &str, precision: Precision) -> Option<Res<Nemotron>> {
         let config = crate::weights::local_file(repo, "config.json")?;

@@ -1348,6 +1348,13 @@ fn pull(args: Args) -> Res<()> {
         println!("  an image pipeline, {} files", files.len());
         return pulled_for_a_server(&repo);
     }
+    if kvad::speech::nemotron::Nemotron::pull(&repo, &watch)? {
+        if let Some(local) = hub::find_local(&repo) {
+            println!("  {} on disk", hub::human_bytes(local.bytes));
+        }
+        println!("\nfind who speaks when with:  kvad diarize FILE, or kvad transcribe FILE --speakers");
+        return Ok(());
+    }
 
     // Read the config first: no point downloading gigabytes for an
     // architecture we cannot run. A repo with no config, whose only model

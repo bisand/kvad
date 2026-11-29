@@ -52,6 +52,13 @@ targets:
         # The build settings, not XcodeGen's own 1.0 and 1.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Export compliance, answered in the build instead of in App Store
+        # Connect for each one. The core encrypts with standard algorithms of
+        # its own (rustls, iroh: TLS 1.3, QUIC, X25519MLKEM768), which App Store
+        # Connect asks no documentation for outside France; Apple's rule is NO
+        # for encryption exempt from documentation, and YES only with the
+        # ITSEncryptionExportComplianceCode it gives for approved documents.
+        ITSAppUsesNonExemptEncryption: false
         # kvad:// links open in the app: the Camera's QR scanner shows one
         # from `kvad remote pair` as a button. The app only fills in the
         # Server field with it; pairing waits for Connect. The app's own

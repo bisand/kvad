@@ -679,6 +679,13 @@ fn search_page(query: &str, limit: usize, wanted: Wanted) -> Res<Vec<HubModel>> 
 /// asked on the way to something slower, and an answer that takes longer than
 /// that is worth less than the default it is refining.
 pub fn remote_arch(id: &str) -> Option<Arch> {
+    Arch::from_model_type(&remote_model_type(id)?)
+}
+
+/// The `config.model_type` behind [`remote_arch`], for the callers that
+/// need to hear about a model with no architecture here: a Whisper, which
+/// is `whisper` and runs as speech.
+pub fn remote_model_type(id: &str) -> Option<String> {
     let path = repo_path(id)?;
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -689,8 +696,7 @@ pub fn remote_arch(id: &str) -> Option<Arch> {
     let url = format!("https://huggingface.co/api/models/{path}?expand[]=config");
     let body = agent.get(&url).call().ok()?.body_mut().read_to_string().ok()?;
     let json: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let model_type = json.get("config")?.get("model_type")?.as_str()?;
-    Arch::from_model_type(model_type)
+    Some(json.get("config")?.get("model_type")?.as_str()?.to_string())
 }
 
 /// A repo's `config.json`, without downloading a byte of its weights.
@@ -1850,6 +1856,7 @@ mod tests {
         // so it has no architecture in the registry either.
         assert!(remote_arch("nobody/has-this-model-at-all-9f3c").is_none());
         assert!(remote_arch("openai/whisper-tiny").is_none());
+        assert_eq!(remote_model_type("openai/whisper-tiny").as_deref(), Some("whisper"));
     }
 
     #[test]

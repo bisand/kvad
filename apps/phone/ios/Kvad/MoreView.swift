@@ -1,5 +1,6 @@
 // The server this phone is connected to, and what else there is. The rest
-// of Kvad (jobs, training, settings…) comes here, screen by screen.
+// of Kvad (jobs, training…) comes here, screen by screen, and the settings
+// each tab keeps behind its title, for whoever looks for them here.
 
 import SwiftUI
 
@@ -26,6 +27,9 @@ struct MoreView: View {
                     if !model.chatError.isEmpty {
                         Text(model.chatError).font(.footnote).foregroundStyle(.red)
                     }
+                }
+                Section("Settings") {
+                    NavigationLink("Speak") { SpeakSettings() }
                 }
                 Section {
                     NavigationLink("Network test") { NetworkTestView() }

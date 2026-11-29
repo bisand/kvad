@@ -277,83 +277,93 @@ private struct TakeView: View {
     }
 }
 
-/// The speech models, to choose the one Speak uses, and the language.
+/// Speak's settings in a sheet, from the model name at the top of Speak.
 private struct SpeakSheet: View {
-    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        @Bindable var model = model
         NavigationStack {
-            List {
-                Section {
-                    ForEach(model.speechModels) { m in
-                        Button { model.speakModel = m.id } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(m.name).foregroundStyle(.primary)
-                                    Text(m.resident ? "\(m.owner) · in memory" : m.owner).font(.subheadline).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if m.id == model.speakModel { Image(systemName: "checkmark").fontWeight(.semibold) }
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Model")
-                } footer: {
-                    Text("Small keeps up live, a word showing about half a second after it is said. Large writes better text, but is slower: use it to transcribe a take again.")
-                }
-                Section("Language") {
-                    Picker("Language", selection: $model.speakLanguage) {
-                        ForEach(speakLanguages, id: \.code) { Text($0.name).tag($0.code) }
+            SpeakSettings()
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
                     }
                 }
-                Section {
-                    Toggle("Speakers", isOn: $model.speakSpeakers)
-                } footer: {
-                    Text("When a take is transcribed again, say who says what: A, B, … in the order they first speak, up to eight. The live text has none, since speakers are told apart once the whole take is heard.")
-                }
-                Section {
-                    Picker("Microphone", selection: $model.speakRoom) {
-                        ForEach(Room.allCases, id: \.self) { Text($0.name).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                } header: {
-                    Text("Microphone")
-                } footer: {
-                    Text(model.speakRoom == .meeting
-                        ? "For a table of people: quieter voices, farther from the phone, are brought up, so that they are heard as soon as the near ones."
-                        : "For one voice near the phone: the sound as the microphone hears it.")
-                }
-                #if DEBUG
-                Section {
-                    Picker("Trial", selection: $model.speakTrial) {
-                        Text("None").tag("")
-                        ForEach(hearingTrials, id: \.name) { Text($0.name).tag($0.name) }
-                    }
-                } header: {
-                    Text("Debug")
-                } footer: {
-                    Text(model.speakRoute.isEmpty ? "A trial records with no gain, in place of the choice above." : "Last take: \(model.speakRoute)")
-                }
-                #endif
-            }
-            .overlay {
-                if model.speechModels.isEmpty {
-                    ContentUnavailableView("No speech models", systemImage: "waveform", description: Text("Pull one on the Mac, such as kvad pull NbAiLab/nb-whisper-small."))
-                }
-            }
-            .navigationTitle("Speak")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-            .refreshable { await model.refreshModels() }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+/// The speech models, to choose the one Speak uses, the language, speakers
+/// and the microphone: in Speak's sheet, and under More for whoever looks
+/// for settings there.
+struct SpeakSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        List {
+            Section {
+                ForEach(model.speechModels) { m in
+                    Button { model.speakModel = m.id } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(m.name).foregroundStyle(.primary)
+                                Text(m.resident ? "\(m.owner) · in memory" : m.owner).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if m.id == model.speakModel { Image(systemName: "checkmark").fontWeight(.semibold) }
+                        }
+                    }
+                }
+            } header: {
+                Text("Model")
+            } footer: {
+                Text("Small keeps up live, a word showing about half a second after it is said. Large writes better text, but is slower: use it to transcribe a take again.")
+            }
+            Section("Language") {
+                Picker("Language", selection: $model.speakLanguage) {
+                    ForEach(speakLanguages, id: \.code) { Text($0.name).tag($0.code) }
+                }
+            }
+            Section {
+                Toggle("Speakers", isOn: $model.speakSpeakers)
+            } footer: {
+                Text("When a take is transcribed again, say who says what: A, B, … in the order they first speak, up to eight. The live text has none, since speakers are told apart once the whole take is heard.")
+            }
+            Section {
+                Picker("Microphone", selection: $model.speakRoom) {
+                    ForEach(Room.allCases, id: \.self) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Microphone")
+            } footer: {
+                Text(model.speakRoom == .meeting
+                    ? "For a table of people: quieter voices, farther from the phone, are brought up, so that they are heard as soon as the near ones."
+                    : "For one voice near the phone: the sound as the microphone hears it.")
+            }
+            #if DEBUG
+            Section {
+                Picker("Trial", selection: $model.speakTrial) {
+                    Text("None").tag("")
+                    ForEach(hearingTrials, id: \.name) { Text($0.name).tag($0.name) }
+                }
+            } header: {
+                Text("Debug")
+            } footer: {
+                Text(model.speakRoute.isEmpty ? "A trial records with no gain, in place of the choice above." : "Last take: \(model.speakRoute)")
+            }
+            #endif
+        }
+        .overlay {
+            if model.speechModels.isEmpty {
+                ContentUnavailableView("No speech models", systemImage: "waveform", description: Text("Pull one on the Mac, such as kvad pull NbAiLab/nb-whisper-small."))
+            }
+        }
+        .navigationTitle("Speak")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await model.refreshModels() }
     }
 }
 

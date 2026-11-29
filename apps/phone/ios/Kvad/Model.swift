@@ -87,7 +87,11 @@ final class AppModel {
     var replying = false
     var chatError = ""
     var models: [ModelInfo] = []
-    var model = ""
+    /// The last chat model chosen, kept across launches; a server without it
+    /// gets its default at connect.
+    var model = UserDefaults.standard.string(forKey: "model") ?? "" {
+        didSet { UserDefaults.standard.set(model, forKey: "model") }
+    }
     var modelsLoading = false
     /// The conversations kept on this phone, the latest first, and the one
     /// open, once it has a first question.
@@ -120,7 +124,10 @@ final class AppModel {
     var speakError = ""
     /// Paused by a call or Siri, and going on after.
     var speakPaused = false
-    var speakModel = ""
+    /// The last speech model chosen, kept as `model` is.
+    var speakModel = UserDefaults.standard.string(forKey: "speakModel") ?? "" {
+        didSet { UserDefaults.standard.set(speakModel, forKey: "speakModel") }
+    }
     var speakLanguage = "no"
     /// Whether a take transcribed again says who says what.
     var speakSpeakers = UserDefaults.standard.bool(forKey: "speakSpeakers") {

@@ -16,6 +16,7 @@
 import { api, sse } from "./api.js";
 import { toasts } from "./toasts.svelte.js";
 import { models } from "./models.svelte.js";
+import { kept, keep } from "./kept.js";
 
 /** Sizes worth offering. LTX-2.5 wants both sides a multiple of 64, and was
  *  measured here at 768×512 and 1536×1024; anything else can be typed. */
@@ -37,7 +38,14 @@ export const lengthOf = (v) => (v.seconds ? `${v.seconds} s` : "length from the 
 
 class Videos {
   /** Which video model to ask: a repo id, or a resident's `repo@backend`. */
-  model = $state(null);
+  #model = $state(kept("model.videos"));
+  get model() {
+    return this.#model;
+  }
+  set model(id) {
+    this.#model = id;
+    keep("model.videos", id);
+  }
   prompt = $state("a lighthouse on a cliff at dusk, waves breaking on the rocks below, gulls calling");
   /** Blank means the model's own default. */
   width = $state(null);

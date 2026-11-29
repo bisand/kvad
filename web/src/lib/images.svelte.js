@@ -9,6 +9,7 @@
 import { api, sse } from "./api.js";
 import { toasts } from "./toasts.svelte.js";
 import { models } from "./models.svelte.js";
+import { kept, keep } from "./kept.js";
 
 /** Sizes worth offering, as SDXL was trained on them: about a megapixel, in
  *  the aspect ratios of its training buckets. Anything else can be typed. */
@@ -22,7 +23,14 @@ export const SIZES = [
 
 class Images {
   /** Which image model to ask: a repo id, or a resident's `repo@backend`. */
-  model = $state(null);
+  #model = $state(kept("model.images"));
+  get model() {
+    return this.#model;
+  }
+  set model(id) {
+    this.#model = id;
+    keep("model.images", id);
+  }
   prompt = $state("a lighthouse on a cliff at dusk, oil painting");
   negative = $state("");
   /** Blank means the model's own default. */

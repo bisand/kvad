@@ -22,6 +22,7 @@
 import { sse } from "./api.js";
 import { models } from "./models.svelte.js";
 import { toasts } from "./toasts.svelte.js";
+import { kept, keep } from "./kept.js";
 
 /** The server's limit on a recording (`speech::MAX_FILE`). Checked here too,
  *  so 300 MB is not uploaded only to be refused. */
@@ -100,9 +101,16 @@ const EXTENSIONS = { text: "txt", srt: "srt", vtt: "vtt" };
 class Transcribe {
   /** What the page listens to: "file", a recording, or "microphone", live
    *  (`live.svelte.js`). */
-  mode = $state("file");
+  mode = $state("microphone");
   /** Which Whisper: a repo id, or a resident's `repo@backend`. */
-  model = $state(null);
+  #model = $state(kept("model.transcribe"));
+  get model() {
+    return this.#model;
+  }
+  set model(id) {
+    this.#model = id;
+    keep("model.transcribe", id);
+  }
   /** The recording, a `File`. */
   file = $state(null);
   /** "" for the checkpoint's own, "auto" to have it guessed, or a code. */

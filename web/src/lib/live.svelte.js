@@ -14,6 +14,7 @@
 
 import { models } from "./models.svelte.js";
 import { toasts } from "./toasts.svelte.js";
+import { kept, keep } from "./kept.js";
 
 /** What the worklet does, as a string: it is loaded from a Blob, so the
  *  build needs no second entry point for it. */
@@ -112,7 +113,14 @@ class Quiet {
 
 class Live {
   /** Which Whisper: a repo id, or a resident's `repo@backend`. */
-  model = $state(null);
+  #model = $state(kept("model.live"));
+  get model() {
+    return this.#model;
+  }
+  set model(id) {
+    this.#model = id;
+    keep("model.live", id);
+  }
   language = $state("");
   prompt = $state("");
 

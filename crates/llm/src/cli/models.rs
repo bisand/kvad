@@ -282,6 +282,8 @@ pub fn pull(remote: &Remote, args: &Args) -> Res<()> {
         (true, _) => {}
         (false, true) => println!("\nguided videos, 30 steps unless --steps says:  kvad videos make \"…\" --guidance 3"),
         (false, false) => match kind().as_deref() {
+            // The server lists no diarizer among its models.
+            _ if repo.eq_ignore_ascii_case(kvad::speech::nemotron::REPO) => println!("\nfind who speaks when with:  kvad transcribe FILE --speakers"),
             Some("lora") => println!("\napply it with:  kvad images make \"…\" --model MODEL --lora {repo}"),
             Some("video lora") => println!("\napply it with:  kvad videos make \"…\" --lora {repo}"),
             Some("image") => println!("\nmake a picture with:  kvad images make \"…\" --model {repo}"),

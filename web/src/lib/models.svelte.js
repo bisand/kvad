@@ -6,6 +6,7 @@
 
 import { api, sse } from "./api.js";
 import { toasts } from "./toasts.svelte.js";
+import { kept, keep } from "./kept.js";
 
 class Models {
   /** The last listing, or null before the first one arrives. */
@@ -56,7 +57,14 @@ class Models {
    * The id (`repo@backend`) of the model the Chat page talks to, when
    * somebody picked one. Null means the server's own choice.
    */
-  picked = $state(null);
+  #picked = $state(kept("model.chat"));
+  get picked() {
+    return this.#picked;
+  }
+  set picked(id) {
+    this.#picked = id;
+    keep("model.chat", id);
+  }
 
   /**
    * The model a page that names none talks to: the one picked, while it is

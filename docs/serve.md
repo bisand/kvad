@@ -547,6 +547,22 @@ whether anything answers. A job the service manager calls running that does
 not answer on its port is the failure people actually hit, and a status
 command that only asked the service manager would call it fine.
 
+### Claude as a client: `kvad mcp`
+
+`kvad mcp` is the same client speaking the Model Context Protocol on stdin and
+stdout, so Claude Code and the Claude app can hand the server a recording and
+read back what was said. Its one tool, `transcribe`, is `kvad transcribe FILE`
+as plain text, with `speakers` for who said what, and the same nothing kept.
+It reaches the server the way every command does, with the same key, and logs
+to stderr, because a stray line on stdout ends the session. Add it once:
+
+```
+claude mcp add --scope user kvad -- kvad mcp
+```
+
+The Claude app takes it in `claude_desktop_config.json`, under `mcpServers`,
+as `"kvad": { "command": "<path from which kvad>", "args": ["mcp"] }`.
+
 ## Accounts, and a password that is lost
 
 With `auth.mode = "local"` or `"basic"`, a server with no accounts prints a

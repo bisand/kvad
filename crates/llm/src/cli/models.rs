@@ -1037,62 +1037,15 @@ pub fn transcribe(remote: &Remote, args: &Args) -> Res<()> {
         eprintln!("usage: kvad transcribe FILE --model MODEL [--language CODE] [--format text|json|verbose_json|srt|vtt]");
         std::process::exit(2);
     };
-    if args.model.is_none() {
-        return Err("which Whisper? --model NbAiLab/nb-whisper-small, say, or openai/whisper-small".into());
-    }
     // `--json` is what the server sent, and its fullest answer.
     let format = crate::speech_format(args, if args.json { Format::VerboseJson } else { Format::Text })?;
-    let path = std::path::Path::new(&file);
-    let size = std::fs::metadata(path).map_err(|e| format!("{file}: {e}"))?.len();
-    if size > kvad::speech::MAX_FILE as u64 {
-        return Err(format!(
-            "{file} is {} MB, and a server takes recordings up to {} MB. \
-             Compressed it fits: FLAC is about half a WAV, or transcribe it here with --local",
-            size >> 20,
-            kvad::speech::MAX_FILE >> 20
-        )
-        .into());
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("{file}: {e}"))?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
-
-    let model = ready(remote, args)?;
-    let mut parts = vec![
-        Part::file("file", &name, bytes),
-        Part::text("model", out::s(&model["id"])),
-        Part::text("response_format", format_name(format)),
-    ];
-    if let Some(l) = &args.language {
-        parts.push(Part::text("language", l));
-    }
-    if let Some(p) = &args.prompt {
-        parts.push(Part::text("prompt", p));
-    }
-    if args.temperature_given {
-        parts.push(Part::text("temperature", args.temperature));
-    }
-    if args.seed_given {
-        parts.push(Part::text("seed", args.seed));
-    }
-    if args.timestamps {
-        parts.push(Part::text("timestamps", true));
-    }
-    if args.word_times {
-        parts.push(Part::text("timestamp_granularities[]", "word"));
-    }
-    if args.speakers {
-        parts.push(Part::text("diarize", true));
-    }
+    let mut parts = form(remote, args, &file, format)?;
 
     let started = std::time::Instant::now();
     // Speakers come once the whole recording has been heard.
     let streaming = format == Format::Text && args.out.is_none() && !args.json && !args.speakers;
     if !streaming {
-        let body = Some(Body::Form(parts));
-        let text = match args.translate {
-            true => remote.call_text("post", "/v1/audio/translations", body)?,
-            false => remote.call_text("post", "/v1/audio/transcriptions", body)?,
-        };
+        let text = send(remote, args, parts)?;
         eprintln!("{file} in {:.1} s", started.elapsed().as_secs_f32());
         match &args.out {
             Some(out) => {
@@ -1142,6 +1095,70 @@ pub fn transcribe(remote: &Remote, args: &Args) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The whole transcript of `file` as `format`, at once: what `kvad mcp`
+/// hands back, and what `kvad transcribe` writes when it does not stream.
+pub fn transcript(remote: &Remote, args: &Args, file: &str, format: kvad::speech::Format) -> Res<String> {
+    send(remote, args, form(remote, args, file, format)?)
+}
+
+/// The request for a recording: the file, and the Whisper to hear it, loaded.
+fn form(remote: &Remote, args: &Args, file: &str, format: kvad::speech::Format) -> Res<Vec<kvad::client::Part>> {
+    use kvad::client::Part;
+    if args.model.is_none() {
+        return Err("which Whisper? --model NbAiLab/nb-whisper-small, say, or openai/whisper-small".into());
+    }
+    let path = std::path::Path::new(&file);
+    let size = std::fs::metadata(path).map_err(|e| format!("{file}: {e}"))?.len();
+    if size > kvad::speech::MAX_FILE as u64 {
+        return Err(format!(
+            "{file} is {} MB, and a server takes recordings up to {} MB. \
+             Compressed it fits: FLAC is about half a WAV, or transcribe it here with --local",
+            size >> 20,
+            kvad::speech::MAX_FILE >> 20
+        )
+        .into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{file}: {e}"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+
+    let model = ready(remote, args)?;
+    let mut parts = vec![
+        Part::file("file", &name, bytes),
+        Part::text("model", out::s(&model["id"])),
+        Part::text("response_format", format_name(format)),
+    ];
+    if let Some(l) = &args.language {
+        parts.push(Part::text("language", l));
+    }
+    if let Some(p) = &args.prompt {
+        parts.push(Part::text("prompt", p));
+    }
+    if args.temperature_given {
+        parts.push(Part::text("temperature", args.temperature));
+    }
+    if args.seed_given {
+        parts.push(Part::text("seed", args.seed));
+    }
+    if args.timestamps {
+        parts.push(Part::text("timestamps", true));
+    }
+    if args.word_times {
+        parts.push(Part::text("timestamp_granularities[]", "word"));
+    }
+    if args.speakers {
+        parts.push(Part::text("diarize", true));
+    }
+    Ok(parts)
+}
+
+fn send(remote: &Remote, args: &Args, parts: Vec<kvad::client::Part>) -> Res<String> {
+    let body = Some(Body::Form(parts));
+    Ok(match args.translate {
+        true => remote.call_text("post", "/v1/audio/translations", body)?,
+        false => remote.call_text("post", "/v1/audio/transcriptions", body)?,
+    })
 }
 
 /// What a format is called in a request.

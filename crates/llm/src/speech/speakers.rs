@@ -101,6 +101,112 @@ pub fn diarize(
     out
 }
 
+/// Speakers for a live transcription's settled words, from Nemotron's
+/// stream over the same audio (`docs/live-speakers.md`).
+///
+/// A word's label is given once the probabilities reach [`NEAREST`] past
+/// its end, so the rule [`assign`] uses has all it reads, and it never
+/// changes: a frame's probabilities are final once given, and the stream's
+/// speaker cache keeps each voice on its number. Words wait in the order
+/// they were settled, and come out in it.
+pub struct Labels {
+    stream: super::nemotron::Stream,
+    speakers: usize,
+    /// Every frame's probabilities since the session began, `[frames][speakers]`.
+    /// shortcut: 3 MB an hour of audio kept whole, trim behind the oldest waiting word when sessions run for days.
+    probs: Vec<f32>,
+    waiting: std::collections::VecDeque<super::align::Word>,
+    /// Nemotron's numbers in the order their first word was heard: `A`, `B`, ….
+    names: Vec<usize>,
+    last: Option<usize>,
+}
+
+/// The most of a word's time its speaker is judged by, in seconds.
+const LONGEST_WORD: f64 = 1.0;
+
+/// The stream's sizes, in 80 ms steps: a run scores 25 (2 s), reading
+/// seven after them. The card's 1.04 s setting (6 and 7) costs the CPU more
+/// than a second a second of audio; this, a third (`docs/live-speakers.md`).
+pub const LIVE_CHUNK: usize = 25;
+pub const LIVE_RIGHT: usize = 7;
+
+impl Labels {
+    pub fn new(model: &super::nemotron::Nemotron) -> Labels {
+        Labels {
+            stream: model.stream(LIVE_CHUNK, LIVE_RIGHT),
+            speakers: model.config.speakers,
+            probs: Vec::new(),
+            waiting: Default::default(),
+            names: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// More of the session's audio, 16 kHz mono: what Whisper was pushed.
+    pub fn hear(&mut self, model: &super::nemotron::Nemotron, samples: &[f32]) {
+        self.probs.extend(self.stream.run(model, samples));
+    }
+
+    /// Seconds of audio whose speakers are known.
+    pub fn covered(&self) -> f32 {
+        (self.probs.len() / self.speakers) as f32 / 100.0
+    }
+
+    /// Words just settled, timed ([`super::Update::words`]), to be labelled.
+    pub fn settled(&mut self, words: impl IntoIterator<Item = super::align::Word>) {
+        // The last word an update settles is timed on to the end of its
+        // window when nothing is written after it: its start is what is sure.
+        let most = LONGEST_WORD as f32;
+        self.waiting.extend(words.into_iter().map(|w| super::align::Word { end: w.end.min(w.start + most), ..w }));
+    }
+
+    /// The waiting words whose labels are now known, in order, each with
+    /// its speaker's name. With `all`, every one, by what is known: the end
+    /// of a turn, when no more audio will come to tell.
+    pub fn labelled(&mut self, all: bool) -> Vec<(String, super::align::Word)> {
+        let covered = self.covered() as f64;
+        let mut out = Vec::new();
+        // Words before anyone is heard wait for the first who is.
+        let mut unknown = 0;
+        while unknown < self.waiting.len() {
+            let w = &self.waiting[unknown];
+            if !all && w.end as f64 + NEAREST > covered {
+                break;
+            }
+            let who = self.speaker_of(w.start as f64, w.end as f64).or(self.last);
+            let Some(k) = who else {
+                unknown += 1;
+                continue;
+            };
+            self.last = Some(k);
+            let i = self.names.iter().position(|&n| n == k).unwrap_or_else(|| {
+                self.names.push(k);
+                self.names.len() - 1
+            });
+            out.extend(self.waiting.drain(..=unknown).map(|w| (label(i), w)));
+            unknown = 0;
+        }
+        if all {
+            out.extend(self.waiting.drain(..).map(|w| (label(0), w)));
+        }
+        out
+    }
+
+    /// Nemotron's number for `start..end`, by [`speaker_of`] over the turns
+    /// of the frames around it.
+    fn speaker_of(&self, start: f64, end: f64) -> Option<usize> {
+        let s = self.speakers;
+        let frame = |t: f64| ((t.max(0.0) * 100.0) as usize).min(self.probs.len() / s);
+        let (a, b) = (frame(start - NEAREST - 0.1), frame(end + NEAREST + 0.1));
+        let at = a as f64 / 100.0;
+        let turns: Vec<Turn> = super::nemotron::turns(&self.probs[a * s..b * s], s, 0.5)
+            .into_iter()
+            .map(|t| Turn { start: t.start + at, end: t.end + at, ..t })
+            .collect();
+        speaker_of(&turns, start, end).and_then(|n| n.strip_prefix("speaker_")?.parse().ok())
+    }
+}
+
 /// `A` to `Z`, then `AA`, `AB`, …
 fn label(i: usize) -> String {
     match i {
@@ -239,6 +345,26 @@ mod tests {
         s.text = " Hei.".into();
         let out = assign(&transcript(vec![s.clone()]), &[turn("q", 0.5, 2.0)]);
         assert_eq!(out.segments, vec![Segment { speaker: Some("A".into()), ..s }]);
+    }
+
+    #[test]
+    fn live_labels_wait_for_the_audio_after_a_word_and_never_change() {
+        // Two of Nemotron's speakers: its 1 talks for 1.5 s, then its 0.
+        let mut l = Labels { stream: crate::speech::nemotron::Stream::idle(), speakers: 2, probs: Vec::new(), waiting: Default::default(), names: Vec::new(), last: None };
+        let frames = |l: &mut Labels, n: usize, who: usize| l.probs.extend((0..n).flat_map(|_| if who == 0 { [0.9, 0.1] } else { [0.1, 0.9] }));
+        l.settled([word(" en", 0.2, 0.5), word(" to", 0.6, 1.0), word(" tre", 1.7, 2.0)]);
+        frames(&mut l, 100, 1);
+        // Known to 1 s: `en` has the half second after it, `to` not yet.
+        assert_eq!(l.labelled(false), [("A".to_string(), word(" en", 0.2, 0.5))]);
+        frames(&mut l, 50, 1);
+        frames(&mut l, 100, 0);
+        let got = l.labelled(false);
+        assert_eq!(got.iter().map(|(w, x)| (w.as_str(), x.word.as_str())).collect::<Vec<_>>(), [("A", " to"), ("B", " tre")]);
+        // A word nobody's turn comes near takes the speaker before it, and
+        // the end of a turn labels what waits however little is known.
+        l.settled([word(" fire", 30.0, 30.4)]);
+        assert!(l.labelled(false).is_empty());
+        assert_eq!(l.labelled(true)[0].0, "B");
     }
 
     /// The plan's word-level table: each Whisper's transcript of each

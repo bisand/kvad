@@ -947,6 +947,13 @@ measured.
 6. **Live labels** on Nemotron's streaming mode, on the live endpoint
    (#260), measured by `live_speed --speakers`. *Done* as in *Live
    labels*.
+   **Prototyped** (2026-11-30, [live speakers](live-speakers.md)):
+   `nemotron::Stream`, `speakers::Labels` and
+   `kvad.transcription.speaker` on `/v1/realtime`, measured by
+   `live_speakers` rather than `live_speed`. The card's 1.04 s setting
+   costs the CPU 1.2 s a second of audio; 2 s chunks a third of that, at
+   0.2 points more DER. Labels never change, and follow the settled text
+   by about 1.4 s. Not yet measured on a real meeting.
 
 The pyannote pipeline, for tracks, names and more than eight speakers:
 

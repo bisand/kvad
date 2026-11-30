@@ -73,7 +73,7 @@ struct ChatView: View {
                         .accessibilityLabel("New chat")
                 }
             }
-            .sheet(isPresented: $choosing) { ModelSheet() }
+            .sheet(isPresented: $choosing) { ModelSheet(title: "Chat models", models: model.chatModels, chosen: Bindable(model).model) }
             .sheet(isPresented: $listing) { ConversationsSheet() }
         }
     }
@@ -155,16 +155,19 @@ struct Composer: View {
     }
 }
 
-/// The chat models, to choose the one the chat asks.
+/// Models of one kind, to choose the one a screen asks.
 struct ModelSheet: View {
+    let title: String
+    let models: [ModelInfo]
+    @Binding var chosen: String
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            List(model.chatModels) { m in
+            List(models) { m in
                 Button {
-                    model.model = m.id
+                    chosen = m.id
                     dismiss()
                 } label: {
                     HStack {
@@ -175,18 +178,18 @@ struct ModelSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if m.id == model.model {
+                        if m.id == chosen {
                             Image(systemName: "checkmark").fontWeight(.semibold)
                         }
                     }
                 }
             }
             .overlay {
-                if model.chatModels.isEmpty {
-                    ContentUnavailableView("No chat models", systemImage: "square.stack.3d.up", description: Text("Pull one on the Mac with kvad pull."))
+                if models.isEmpty {
+                    ContentUnavailableView("No \(title.lowercased())", systemImage: "square.stack.3d.up", description: Text("Pull one on the Mac with kvad pull."))
                 }
             }
-            .navigationTitle("Chat models")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

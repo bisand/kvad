@@ -207,6 +207,80 @@ impl Server {
     }
 }
 
+/// Images: the server keeps every one it makes (crates/serve/src/images.rs),
+/// so the phone lists them, fetches each once into a cache, and asks for
+/// new ones.
+impl Server {
+    /// The images this key's account has made, the newest first, each as the
+    /// server's gallery has it.
+    pub fn images(&self) -> Res<Vec<Value>> {
+        self.get("/api/images")?.as_array().cloned().ok_or_else(|| "The server's image list was not a list.".into())
+    }
+
+    /// Image `id`'s PNG, written to `file` whole or not at all.
+    pub fn image_to(&self, id: i64, file: &std::path::Path) -> Res<()> {
+        let req = self.request("GET", &format!("/api/images/{id}"), "image/png").body(Vec::new()).map_err(|e| e.to_string())?;
+        let response = self.send(req)?;
+        if response.status().as_u16() >= 400 {
+            return read(response).map(|_| ());
+        }
+        let part = file.with_extension("part");
+        let written = std::fs::File::create(&part).and_then(|mut out| std::io::copy(&mut response.into_body().into_reader(), &mut out));
+        written.and_then(|_| std::fs::rename(&part, file)).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("The image could not be fetched: {e}")
+        })
+    }
+
+    pub fn delete_image(&self, id: i64) -> Res<()> {
+        let req = self.request("DELETE", &format!("/api/images/{id}"), "application/json").body(Vec::new()).map_err(|e| e.to_string())?;
+        read(self.send(req)?).map(|_| ())
+    }
+
+    /// An image of `prompt` from `model`, `size` (`WIDTHxHEIGHT`, or empty
+    /// for the model's own), each denoising step to `step` and its rough
+    /// preview, a base64 PNG, to `preview`. The new image's id, or `None`
+    /// when `stop` was set first.
+    pub fn paint(&self, model: &str, prompt: &str, size: &str, stop: &AtomicBool, mut step: impl FnMut(u64, u64), mut preview: impl FnMut(&str)) -> Res<Option<i64>> {
+        let mut body = json!({ "model": model, "prompt": prompt, "stream": true, "preview": true, "response_format": "url" });
+        if !size.is_empty() {
+            body["size"] = json!(size);
+        }
+        let req = self
+            .request("POST", "/v1/images/generations", "text/event-stream")
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let response = self.send(req)?;
+        if response.status().as_u16() >= 400 {
+            return read(response).and(Err("The server made no image.".into()));
+        }
+        let mut lines = BufReader::new(response.into_body().into_reader());
+        let mut line = String::new();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                // Hanging up is what stops the server, at its next step.
+                return Ok(None);
+            }
+            line.clear();
+            if lines.read_line(&mut line).map_err(|e| format!("The image broke off: {e}"))? == 0 {
+                return Err("The image broke off before it was done.".into());
+            }
+            let Some(data) = line.trim_end().strip_prefix("data:") else { continue };
+            let v: Value = serde_json::from_str(data.trim_start()).map_err(|_| "The server sent a step that was not JSON.".to_string())?;
+            if let Some(message) = error_message(&v) {
+                return Err(message);
+            }
+            match v["type"].as_str() {
+                Some("image_generation.step") => step(v["step"].as_u64().unwrap_or(0), v["total"].as_u64().unwrap_or(0)),
+                Some("image_generation.partial_image") => preview(v["b64_json"].as_str().unwrap_or_default()),
+                Some("image_generation.completed") => return v["kvad"]["id"].as_i64().map(Some).ok_or_else(|| "The server made an image and gave it no id.".into()),
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Server {
     /// A WebSocket to `path` (with its query), for the live transcription
     /// of `docs/speech-plan.md`: a stream through the tunnel, or a TCP

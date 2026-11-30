@@ -43,6 +43,9 @@ struct State {
     /// The conversation's id, once it has a first question: what it is kept
     /// as on the phone.
     chat: Option<String>,
+    /// An image being made, and what stops it.
+    painting: bool,
+    paint_stop: Arc<AtomicBool>,
     /// Counts connections. An answer for an earlier one, which a disconnect
     /// has since ended, is dropped.
     connection: u64,
@@ -84,6 +87,11 @@ impl Session {
                 (self.emit)(event("disconnected", json!({})));
             }
             "unpair" => self.unpair(),
+            "images" => self.images(),
+            "image_fetch" => self.fetch_image(text("folder"), args["id"].as_i64().unwrap_or(0)),
+            "image_create" => self.create_image(text("model"), text("prompt"), text("size"), text("folder")),
+            "image_stop" => self.state.lock().unwrap().paint_stop.store(true, Ordering::Relaxed),
+            "image_delete" => self.delete_image(text("folder"), args["id"].as_i64().unwrap_or(0)),
             "network_changed" => {
                 if let Some(server) = self.state.lock().unwrap().server.as_ref() {
                     server.network_changed();
@@ -259,6 +267,98 @@ impl Session {
         });
     }
 
+    fn images(&self) {
+        let Some(server) = self.server() else {
+            return (self.emit)(event("images_failed", json!({ "error": "Not connected to a server." })));
+        };
+        let emit = self.emit.clone();
+        std::thread::spawn(move || match server.images() {
+            Ok(images) => emit(event("images", json!({ "images": images }))),
+            Err(e) => emit(event("images_failed", json!({ "error": e }))),
+        });
+    }
+
+    /// Image `id` into `folder`, `<id>.png`, unless it is there already: the
+    /// server's copy is the image, this one a cache of it.
+    fn fetch_image(&self, folder: String, id: i64) {
+        let fail = |e: &str| (self.emit)(event("image_fetch_failed", json!({ "id": id, "error": e })));
+        let Some(server) = self.server() else { return fail("Not connected to a server.") };
+        if folder.is_empty() {
+            return fail("An image needs a folder to be kept in.");
+        }
+        let emit = self.emit.clone();
+        std::thread::spawn(move || {
+            let file = std::path::Path::new(&folder).join(format!("{id}.png"));
+            match if file.exists() { Ok(()) } else { server.image_to(id, &file) } {
+                Ok(()) => emit(event("image_fetched", json!({ "id": id }))),
+                Err(e) => emit(event("image_fetch_failed", json!({ "id": id, "error": e }))),
+            }
+        });
+    }
+
+    /// A new image, each step of it as it comes, then the image itself
+    /// fetched into `folder`.
+    fn create_image(&self, model: String, prompt: String, size: String, folder: String) {
+        let prompt = prompt.trim().to_string();
+        let fail = |e: &str| (self.emit)(event("image_failed", json!({ "error": e })));
+        let (server, stop, connection) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(server) = st.server.clone() else { return fail("Not connected to a server.") };
+            if st.painting {
+                return fail("An image is still being made. Stop it first.");
+            }
+            if prompt.is_empty() || model.is_empty() {
+                return fail("An image needs a model and a prompt.");
+            }
+            st.paint_stop = Arc::new(AtomicBool::new(false));
+            st.painting = true;
+            (server, st.paint_stop.clone(), st.connection)
+        };
+        let (emit, state) = (self.emit.clone(), self.state.clone());
+        std::thread::spawn(move || {
+            let result = server.paint(
+                &model,
+                &prompt,
+                &size,
+                &stop,
+                |step, total| emit(event("image_step", json!({ "step": step, "total": total }))),
+                |png| emit(event("image_preview", json!({ "png": png }))),
+            );
+            let result = result.and_then(|id| match id {
+                Some(id) => server.image_to(id, &std::path::Path::new(&folder).join(format!("{id}.png"))).map(|_| Some(id)),
+                None => Ok(None),
+            });
+            let mut st = state.lock().unwrap();
+            if st.connection != connection {
+                return;
+            }
+            st.painting = false;
+            drop(st);
+            match result {
+                Ok(Some(id)) => emit(event("image_done", json!({ "id": id }))),
+                Ok(None) => emit(event("image_stopped", json!({}))),
+                Err(e) => emit(event("image_failed", json!({ "error": e }))),
+            }
+        });
+    }
+
+    /// Image `id`, on the server and in `folder`.
+    fn delete_image(&self, folder: String, id: i64) {
+        let Some(server) = self.server() else {
+            return (self.emit)(event("images_failed", json!({ "error": "Not connected to a server." })));
+        };
+        let emit = self.emit.clone();
+        std::thread::spawn(move || match server.delete_image(id) {
+            Ok(()) => {
+                if !folder.is_empty() {
+                    let _ = std::fs::remove_file(std::path::Path::new(&folder).join(format!("{id}.png")));
+                }
+                emit(event("image_deleted", json!({ "id": id })))
+            }
+            Err(e) => emit(event("images_failed", json!({ "error": e }))),
+        });
+    }
+
     fn unpair(&self) {
         let Some(server) = self.state.lock().unwrap().server.clone() else {
             return (self.emit)(event("unpair_failed", json!({ "error": "Not connected to a server." })));
@@ -286,6 +386,7 @@ impl Session {
 fn reset(state: &Mutex<State>) {
     let mut st = state.lock().unwrap();
     st.stop.store(true, Ordering::Relaxed);
+    st.paint_stop.store(true, Ordering::Relaxed);
     let connection = st.connection + 1;
     *st = State { connection, ..State::default() };
 }

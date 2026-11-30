@@ -41,6 +41,19 @@ enum Room: String, CaseIterable {
     }
 }
 
+/// The shapes Create offers. Square is the model's own size; the others are
+/// SDXL's training buckets, about as many pixels, which is what the image
+/// models here draw best at (web/src/lib/images.svelte.js has the same).
+enum ImageShape: String, CaseIterable {
+    case square, portrait, landscape
+
+    var name: String { rawValue.capitalized }
+    var symbol: String { ["square", "rectangle.portrait", "rectangle"][index] }
+    var size: String { ["", "832x1216", "1216x832"][index] }
+    var ratio: CGFloat { [1, 832.0 / 1216, 1216.0 / 832][index] }
+    private var index: Int { Self.allCases.firstIndex(of: self)! }
+}
+
 #if DEBUG
 /// The ways of hearing compared for *Hearing the far end of the table*, by
 /// name, for the debug picker and `KVAD_PHONE_MIC`. Each records with no
@@ -152,6 +165,35 @@ final class AppModel {
     /// Takes being transcribed again, with the text so far.
     var again: [String: String] = [:]
     private let microphone = Microphone()
+
+    // Create
+    /// The images the server keeps for this account, the newest first.
+    var images: [GalleryImage] = []
+    var imagePrompt = ""
+    /// The last image model chosen, kept as `model` is.
+    var imageModel = UserDefaults.standard.string(forKey: "imageModel") ?? "" {
+        didSet { UserDefaults.standard.set(imageModel, forKey: "imageModel") }
+    }
+    var imageShape = ImageShape(rawValue: UserDefaults.standard.string(forKey: "imageShape") ?? "") ?? .square {
+        didSet { UserDefaults.standard.set(imageShape.rawValue, forKey: "imageShape") }
+    }
+    var painting = false
+    var paintStep = 0
+    var paintTotal = 0
+    var paintPreview: UIImage?
+    /// What is being drawn, as it was asked: the prompt box is free meanwhile.
+    var paintPrompt = ""
+    var paintShape = ImageShape.square
+    var createError = ""
+    /// The images whose file is on this phone.
+    var imagesHere: Set<Int> = []
+    @ObservationIgnored private var imagesComing: Set<Int> = []
+    /// Where this server's images are cached: Caches/Images/<server>. The
+    /// server keeps each image; this is a copy iOS may clear, fetched again.
+    private(set) var imagesFolder = URL.cachesDirectory
+
+    var imageModels: [ModelInfo] { models.filter { $0.kind == "image" } }
+    var imageModelName: String { imageModel.isEmpty ? "Choose a model" : ModelInfo(id: imageModel, kind: "", resident: false).name }
 
     var chatModels: [ModelInfo] { models.filter { $0.kind == "chat" } }
     var speechModels: [ModelInfo] { models.filter { $0.kind == "speech" } }
@@ -388,6 +430,51 @@ final class AppModel {
         Core.send("retranscribe", ["folder": folder, "id": take.id, "model": speakModel, "language": take.language.isEmpty ? speakLanguage : take.language, "speakers": speakSpeakers])
     }
 
+    func loadImages() {
+        Core.send("images")
+    }
+
+    func imageFile(_ id: Int) -> URL {
+        imagesFolder.appendingPathComponent("\(id).png")
+    }
+
+    /// Image `id`'s file onto this phone, unless it is here or on its way.
+    func fetchImage(_ id: Int) {
+        if FileManager.default.fileExists(atPath: imageFile(id).path) {
+            imagesHere.insert(id)
+        } else if imagesComing.insert(id).inserted {
+            Core.send("image_fetch", ["folder": imagesFolder.path, "id": id])
+        }
+    }
+
+    func createImage() {
+        let prompt = imagePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !painting, !imageModel.isEmpty else { return }
+        painting = true
+        paintStep = 0
+        paintTotal = 0
+        paintPreview = nil
+        paintPrompt = prompt
+        paintShape = imageShape
+        createError = ""
+        hold("image")
+        Core.send("image_create", ["model": imageModel, "prompt": prompt, "size": imageShape.size, "folder": imagesFolder.path])
+    }
+
+    func stopImage() {
+        Core.send("image_stop")
+    }
+
+    func deleteImage(_ image: GalleryImage) {
+        Core.send("image_delete", ["folder": imagesFolder.path, "id": image.id])
+    }
+
+    private func paintEnded() {
+        painting = false
+        paintPreview = nil
+        release("image")
+    }
+
     func audioURL(_ take: Take) -> URL {
         Self.takesFolder.appendingPathComponent("\(take.id).wav")
     }
@@ -410,6 +497,16 @@ final class AppModel {
             if model.isEmpty || !c.models.contains(where: { $0.id == model }) { model = c.default }
             if speakModel.isEmpty || !c.models.contains(where: { $0.id == speakModel }) { speakModel = Self.liveModel(c.models) }
             serverText = c.name
+            if imageModel.isEmpty || !c.models.contains(where: { $0.id == imageModel }) {
+                let image = c.models.filter { $0.kind == "image" }
+                imageModel = (image.first { $0.resident } ?? image.first)?.id ?? ""
+            }
+            imagesFolder = URL.cachesDirectory.appendingPathComponent("Images/" + String(c.name.map { $0.isLetter || $0.isNumber ? $0 : "_" }), isDirectory: true)
+            try? FileManager.default.createDirectory(at: imagesFolder, withIntermediateDirectories: true)
+            images = []
+            imagesHere = []
+            imagesComing = []
+            loadImages()
             loadTakes()
             loadChats()
             #if DEBUG
@@ -471,6 +568,9 @@ final class AppModel {
             replying = false
             keyText = ""
             model = ""
+            images = []
+            createError = ""
+            if painting { paintEnded() }
             tab = .chat
         case let .unpairFailed(e):
             chatError = e
@@ -597,6 +697,35 @@ final class AppModel {
             release(id)
             again[id] = nil
             speakError = e
+        case let .images(list):
+            images = list
+        case let .imagesFailed(e):
+            createError = e
+        case let .imageFetched(id):
+            imagesComing.remove(id)
+            imagesHere.insert(id)
+        case let .imageFetchFailed(id, _):
+            // The tile stays blank, and asks again when it is next shown.
+            imagesComing.remove(id)
+        case let .imageStep(step, total):
+            paintStep = step
+            paintTotal = total
+        case let .imagePreview(png):
+            if let data = Data(base64Encoded: png), let image = UIImage(data: data) { paintPreview = image }
+        case let .imageDone(id):
+            paintEnded()
+            imagesHere.insert(id)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            loadImages()
+        case .imageStopped:
+            paintEnded()
+        case let .imageFailed(e):
+            paintEnded()
+            createError = e
+        case let .imageDeleted(id):
+            // Left in imagesHere: the detail still on screen would fetch it
+            // again. Ids are never reused (009-image-ids.sql).
+            images.removeAll { $0.id == id }
         case let .error(e):
             chatError = e
         case .unknown:
@@ -626,7 +755,8 @@ final class AppModel {
 /// `simctl launch` passes `SIMCTL_CHILD_KVAD_PHONE_*` through as these.
 /// `KVAD_PHONE_CONNECT` is a server to connect to at launch, `KVAD_PHONE_TAB`
 /// the tab to open (0 to 4), `KVAD_PHONE_MODEL` the chat model, and
-/// `KVAD_PHONE_SAY` a message to send once connected. `KVAD_PHONE_SPEAK` is
+/// `KVAD_PHONE_SAY` a message to send once connected, and `KVAD_PHONE_IMAGE`
+/// a prompt to make an image of. `KVAD_PHONE_SPEAK` is
 /// a WAV (16 kHz mono 16-bit) to record a take from once connected, played
 /// in at real time in place of the microphone's, then stopped.
 /// `KVAD_PHONE_RECORD` is a number of seconds to record from the microphone
@@ -659,6 +789,11 @@ enum Script {
             m.tab = [Tab.chat, .speak, .create, .models, .more][min(max(tab, 0), 4)]
         }
         if let model = env["KVAD_PHONE_MODEL"] { m.model = model }
+        if let prompt = env["KVAD_PHONE_IMAGE"] {
+            m.tab = .create
+            m.imagePrompt = prompt
+            m.createImage()
+        }
         if let say = env["KVAD_PHONE_SAY"] {
             m.draft = say
             m.send()

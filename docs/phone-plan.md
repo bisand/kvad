@@ -174,9 +174,19 @@ first, each image fetched once into the phone's Caches; a prompt with a
 model and a shape (square at the model's own size, or SDXL's portrait and
 landscape buckets); the rough preview step by step while the Mac draws, and
 Stop; and an image's page with how it was made, Share (and Save to Photos),
-its prompt to reuse, make another, and delete. Not done yet: videos, edits
-with a mask, LoRAs and the other knobs, and a real image model on the
-phone (checked against a scripted server).
+its prompt to reuse, make another, and delete. Not done yet: edits with a
+mask, LoRAs and the other knobs. Checked against sdxl-turbo, 2026-11-30.
+
+*Videos built, 2026-11-30:* Images and Videos side by side in Create. A
+video is the server's job (`/v1/videos`): asked for, it is a tile at once,
+followed on its events with each step's rough look, and goes on with the
+phone locked or the app closed; back in the foreground the app follows what
+is still being made again. A made video's poster is fetched for its tile,
+its MP4 when it is opened, and it plays in the app; Share saves it to
+Photos. A video being made can be stopped and deleted. The length is the
+model's choice from the prompt. Not done yet: a notification when a video
+is done, a length, a picture to start from, and the dev model's guidance.
+Checked against a scripted server only: LTX-2.5 is about 70 GB.
 
 **Phase 4: the tunnel.** Pairing by QR code: the camera through a small
 `objc2` binding to AVFoundation's code scanner (in the end the Camera app's,

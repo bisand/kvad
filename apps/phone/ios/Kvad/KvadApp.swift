@@ -23,7 +23,10 @@ struct KvadApp: App {
         .onChange(of: phase) { _, now in
             // Back in the foreground, maybe on another network: look for
             // paths again rather than wait for the old ones to time out.
-            if now == .active { model.networkChanged() }
+            if now == .active {
+                model.networkChanged()
+                model.resumeVideos()
+            }
         }
     }
 }

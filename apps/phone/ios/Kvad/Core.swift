@@ -131,6 +131,52 @@ struct GalleryImage: Decodable, Identifiable, Hashable {
     var modelName: String { ModelInfo(id: model, kind: "", resident: false).name }
 }
 
+/// A video the server made or is making, from OpenAI's video object and
+/// kvad's fields beside it (crates/serve/src/videos.rs).
+struct GalleryVideo: Decodable, Identifiable, Hashable {
+    let id: Int
+    let model: String
+    let prompt: String
+    /// `queued`, `in_progress`, `completed` or `failed`.
+    let status: String
+    /// 0 to 100.
+    let progress: Int
+    /// What the server is doing, while it is made: `denoising`, …
+    let phase: String
+    /// `4.04`, once the model has chosen the length.
+    let seconds: String?
+    let width: Int
+    let height: Int
+    let fps: Int
+    let seed: UInt64
+    let error: String?
+
+    var modelName: String { ModelInfo(id: model, kind: "", resident: false).name }
+    var live: Bool { status == "queued" || status == "in_progress" }
+    var done: Bool { status == "completed" }
+
+    private enum Keys: String, CodingKey { case model, prompt, status, progress, seconds, error, kvad }
+    private enum KvadKeys: String, CodingKey { case id, width, height, fps, seed, phase }
+    private struct Failure: Decodable { let message: String }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        let k = try c.nestedContainer(keyedBy: KvadKeys.self, forKey: .kvad)
+        id = try k.decode(Int.self, forKey: .id)
+        model = try c.decode(String.self, forKey: .model)
+        prompt = try c.decode(String.self, forKey: .prompt)
+        status = try c.decode(String.self, forKey: .status)
+        progress = try c.decodeIfPresent(Int.self, forKey: .progress) ?? 0
+        seconds = try c.decodeIfPresent(String.self, forKey: .seconds)
+        error = try c.decodeIfPresent(Failure.self, forKey: .error)?.message
+        width = try k.decodeIfPresent(Int.self, forKey: .width) ?? 0
+        height = try k.decodeIfPresent(Int.self, forKey: .height) ?? 0
+        fps = try k.decodeIfPresent(Int.self, forKey: .fps) ?? 0
+        seed = try k.decodeIfPresent(UInt64.self, forKey: .seed) ?? 0
+        phase = try k.decodeIfPresent(String.self, forKey: .phase) ?? ""
+    }
+}
+
 /// One event from the core, by the name that is its only key.
 enum Event: Decodable {
     case ready(server: String, core: String)
@@ -182,6 +228,16 @@ enum Event: Decodable {
     case imageStopped
     case imageFailed(String)
     case imageDeleted(Int)
+    case videos([GalleryVideo])
+    case videosFailed(String)
+    case videoCreated(GalleryVideo)
+    case videoFailed(String)
+    case videoUpdated(GalleryVideo)
+    case videoPreview(Int)
+    case videoLost(id: Int, error: String)
+    case videoFetched(id: Int, poster: Bool)
+    case videoFetchFailed(id: Int, poster: Bool, error: String)
+    case videoDeleted(Int)
     case error(String)
     /// A name this app does not know: a newer core.
     case unknown(String)
@@ -216,6 +272,9 @@ enum Event: Decodable {
     private struct ImageFailure: Decodable { let id: Int; let error: String }
     private struct Step: Decodable { let step: Int; let total: Int }
     private struct Preview: Decodable { let png: String }
+    private struct Videos: Decodable { let videos: [GalleryVideo] }
+    private struct OfVideo: Decodable { let video: GalleryVideo }
+    private struct VideoFile: Decodable { let id: Int; let poster: Bool; let error: String? }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Name.self)
@@ -273,6 +332,16 @@ enum Event: Decodable {
         case "image_stopped": self = .imageStopped
         case "image_failed": self = .imageFailed(try body(Failure.self).error)
         case "image_deleted": self = .imageDeleted(try body(ImageID.self).id)
+        case "videos": self = .videos(try body(Videos.self).videos)
+        case "videos_failed": self = .videosFailed(try body(Failure.self).error)
+        case "video_created": self = .videoCreated(try body(OfVideo.self).video)
+        case "video_failed": self = .videoFailed(try body(Failure.self).error)
+        case "video_updated": self = .videoUpdated(try body(OfVideo.self).video)
+        case "video_preview": self = .videoPreview(try body(ImageID.self).id)
+        case "video_lost": let f = try body(ImageFailure.self); self = .videoLost(id: f.id, error: f.error)
+        case "video_fetched": let f = try body(VideoFile.self); self = .videoFetched(id: f.id, poster: f.poster)
+        case "video_fetch_failed": let f = try body(VideoFile.self); self = .videoFetchFailed(id: f.id, poster: f.poster, error: f.error ?? "")
+        case "video_deleted": self = .videoDeleted(try body(ImageID.self).id)
         case "error": self = .error(try body(Failure.self).error)
         default: self = .unknown(key.stringValue)
         }

@@ -953,7 +953,9 @@ measured.
    `live_speakers` rather than `live_speed`. The card's 1.04 s setting
    costs the CPU 1.2 s a second of audio; 2 s chunks a third of that, at
    0.2 points more DER. Labels never change, and follow the settled text
-   by about 1.4 s. Not yet measured on a real meeting.
+   by about 1.4 s. Not yet measured on a real meeting. **On the GPU**
+   (`kvad_gpu::diarize`, the server's): the card's setting at 0.045 s a
+   second in f16, labels with the text (median 0 after settling).
 
 The pyannote pipeline, for tracks, names and more than eight speakers:
 

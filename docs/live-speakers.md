@@ -1,6 +1,7 @@
 # Speakers while speaking
 
-Written 2026-11-30: a design and a measured prototype for telling speakers
+Written 2026-11-30: a design and a measured prototype, then the same on
+the GPU (*On the GPU*), for telling speakers
 apart *during* a live transcription on `/v1/realtime`, not only once the
 take is over. It is step 6 of [the diarization plan](diarization-plan.md)
 (*Live labels*), on Nemotron-3-Diarization's streaming mode, as that plan
@@ -176,31 +177,71 @@ was ended (`too_far_behind`), as any live session that fast would be.
   after its centre have come, so its frames are the offline path's, not
   zero-padded guesses.
 
-## What it costs, and what it would take to be cheap
+## On the GPU
 
-Nemotron runs on the CPU only; it has no GPU port yet. At 25 + 7 it keeps
-the CPU about a third busy for each live session, in a burst of ~0.9 s
-every two seconds, and two sessions with speakers would take two thirds.
-That is acceptable for one person's meetings on a Mac; it is not for a
-server with many sessions. The two levers, in order:
+Added the same day (`kvad_gpu::diarize`): Nemotron's 31 blocks in candle,
+behind `nemotron::Encoder`, with the spectrogram, the embedding, the
+speaker cache and the head left on the host. A run uploads its steps and
+reads back what they became. `kvad-serve` loads it this way, in f16,
+wherever there is Metal; the `kvad` CLI, which has no GPU, keeps the CPU's.
 
-1. **Nemotron on the GPU** (the plan's next step for the offline path
-   too). The model is 99 M parameters of plain pre-norm transformer, the
-   kind `kvad-gpu` already runs; a run of 540 steps is ~107 GFLOP, perhaps 5–10
-   ms on the M5's GPU (an estimate, to be measured). That would make the card's 1.04 s setting
-   affordable.
-2. **Not reading the cache again every run.** The prefix is the same
-   until the cache changes (every `update` steps), but its rotary
-   positions restart at every chunk and attention is bidirectional, so the
-   keys and values cannot be kept as a decoder keeps them. Not worth it
-   before 1.
+**Agreement** (`diarize::tests::the_gpu_encoder_agrees_with_the_cpu`, the
+encoder's output against the CPU's on the same 376 steps, largest gap over
+largest value): f32 2·10⁻⁶, f16 1.5·10⁻³, q8 2·10⁻², with a run whose last
+30 rows are past the recording the same.
+
+**The stream alone**, as the CPU table above (s/s is seconds of work a
+second of audio; the CPU's f32 beside it):
+
+| chunk + right | FIFO | CPU f32 | GPU f32 | GPU f16 | GPU q8 | DER full (any GPU) |
+|---|---|---|---|---|---|---|
+| offline | 40 | 0.04 | 0.003 | | | 2.0 |
+| **6 + 7** | 264 | 1.21 | 0.071 | **0.045** | 0.051 | 2.5 |
+| 13 + 7 | 264 | 0.62 | 0.034 | 0.022 | 0.025 | 2.6 |
+| 25 + 7 | 264 | 0.33 | 0.019 | 0.012 | 0.014 | 2.7 |
+
+A run of ~540 steps is 23 ms in f16, against ~650 ms on all the CPU's
+cores. f16 is the fastest and gives the CPU's turns, so it is the server's
+precision; q8 is slower here, its blocks' arithmetic being f32 at these
+widths.
+
+**So the live stream is at the card's setting on the GPU**
+(`speakers::live_sizes`: 6 + 7 with the blocks elsewhere, 25 + 7 on the
+CPU). Beside live Whisper (nb-whisper-small, gpu-q8), the same recording
+played in at real time, milliseconds min / median / p90 / max:
+
+| | Whisper update | stream run | label after settling | at the settling update |
+|---|---|---|---|---|
+| Whisper alone | 125 / 175 / 474 / 570 | — | — | — |
+| CPU stream, 25 + 7 | 123 / 172 / 494 / 619 | 2 / 23 / 760 / 958 | median 1.4 s, p90 2.0 s | 60 of 229 |
+| GPU stream, 6 + 7, f16 | 116 / 208 / 529 / 609 | 11 / 155 / 191 / 226 | **median 0**, p90 1.0 s | **154 of 229** |
+
+- **Labels now come with the text.** Two thirds of the words are
+  labelled by the update that settles them, and the rest within a second.
+- **It costs Whisper about 30 ms an update.** The two take turns at the
+  device (`common::alone`: candle's Metal is not safe for two threads),
+  so each waits for the other: Whisper's median 175 → 208 ms, the
+  stream's two runs 46 → 155 ms. Both are well inside the second an
+  update has. On the CPU, Whisper did not notice the stream, and the
+  labels came 1.4 s later.
+- **The labels are the same**: WDER 0.4%, cpWER 1.3%, WER 0.9%, the one
+  wrong label the same word. Through a scratch `kvad-serve` at real
+  time, every turn on the right speaker again, the speaker events' text
+  the deltas' to the character (1183 of 1183).
+
+What is left of the cost is the prefix: every run reads the 528 steps of
+cache and FIFO again for its 6 new ones, because its rotary positions
+restart at every chunk and its attention is bidirectional, so the keys
+and values cannot be kept as a decoder keeps them. At 23 ms a run it is
+not worth changing.
 
 ## Left out
 
 - **The web and phone UI.** Nothing draws the labels yet; the example
   prints them, and a client asks with `session.kvad.speakers`.
 - **Memory accounting**: the diarizer is held outside the resident
-  models' accounting, as the offline path already holds it (~400 MB).
+  models' accounting, as the offline path already holds it: ~400 MB on
+  the host, whose blocks sit idle once the GPU has its own 200 MB of f16.
 - **Long sessions** keep every frame's probabilities (3 MB an hour);
   trimming behind the oldest waiting word is noted in the code.
 - **Real meetings.** The numbers above are a synthetic recording's. The

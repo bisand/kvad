@@ -188,8 +188,22 @@ struct Block {
     mlp: Mlp,
 }
 
+/// The 31 blocks run somewhere other than here: a GPU's
+/// (`kvad_gpu::diarize`). The steps in and the encoded steps out are on
+/// the host either way; the embedding and the head are a few hundredths of
+/// the work and stay here.
+pub trait Encoder: Send + Sync {
+    /// [`Nemotron::encode`]'s work: `x` is `[n][d]`, its first `keys` rows
+    /// the keys.
+    fn encode(&self, x: &[f32], keys: usize) -> Res<Vec<f32>>;
+    /// Where it runs, as `metal f16`.
+    fn label(&self) -> String;
+}
+
 pub struct Nemotron {
     pub config: Config,
+    /// Where the blocks run, when not here.
+    encoder: Option<Box<dyn Encoder>>,
     /// `[d, n_mels × stack]`: eight frames side by side, to one step.
     embed: Weight,
     ln_in: Norm,
@@ -301,6 +315,7 @@ impl Nemotron {
             pool: crate::model::pool(),
             precision,
             config,
+            encoder: None,
         })
     }
 
@@ -311,7 +326,20 @@ impl Nemotron {
 
     pub fn summary(&self) -> String {
         let c = &self.config;
-        format!("nemotron-3-diarization: {}M params, {} blocks, d={}, up to {} speakers, cpu {}", self.params() / 1_000_000, c.layers, c.d, c.speakers, self.precision)
+        let at = self.encoder.as_ref().map_or(format!("cpu {}", self.precision), |e| e.label());
+        format!("nemotron-3-diarization: {}M params, {} blocks, d={}, up to {} speakers, {at}", self.params() / 1_000_000, c.layers, c.d, c.speakers)
+    }
+
+    /// Whether the blocks run somewhere other than this CPU.
+    pub fn encoded_elsewhere(&self) -> bool {
+        self.encoder.is_some()
+    }
+
+    /// The blocks run by `encoder` from now on; the embedding and the head
+    /// stay on the CPU.
+    pub fn on(mut self, encoder: Box<dyn Encoder>) -> Nemotron {
+        self.encoder = Some(encoder);
+        self
     }
 
     /// The spectrogram's steps: each run of `stack` frames (zeros after the
@@ -327,6 +355,10 @@ impl Nemotron {
     /// The encoder over `x`, `[n][d]`, positions from 0, its keys the first
     /// `keys` rows: the rest are past the recording's end.
     pub fn encode(&self, x: &[f32], keys: usize) -> Vec<f32> {
+        if let Some(e) = &self.encoder {
+            // shortcut: a failed GPU pass panics, which the server's blocking task reports; make the stream fallible if it ever fails in practice.
+            return e.encode(x, keys).unwrap_or_else(|why| panic!("Nemotron's encoder failed: {why}"));
+        }
         let c = &self.config;
         let (n, hd) = (x.len() / c.d, c.d / c.heads);
         let mut x = self.ln_in.rows(x);

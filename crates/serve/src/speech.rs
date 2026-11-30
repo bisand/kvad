@@ -231,7 +231,8 @@ async fn listen(who: Identity, headers: &HeaderMap, state: State, body: &[u8], t
 /// asks for speakers, and kept for every one after.
 ///
 /// shortcut: held outside the resident models' memory accounting (about
-/// 400 MB at f32); account for it when the diarizer is a model to choose.
+/// 400 MB at f32 on the host, and 200 MB of f16 blocks on the GPU besides);
+/// account for it when the diarizer is a model to choose.
 pub(crate) fn diarizer() -> Result<std::sync::Arc<kvad::speech::nemotron::Nemotron>, Fail> {
     use kvad::speech::nemotron::{Nemotron, REPO};
     static LOADED: std::sync::Mutex<Option<std::sync::Arc<Nemotron>>> = std::sync::Mutex::new(None);
@@ -239,7 +240,14 @@ pub(crate) fn diarizer() -> Result<std::sync::Arc<kvad::speech::nemotron::Nemotr
     if let Some(m) = &*loaded {
         return Ok(m.clone());
     }
-    let model = match Nemotron::cached(REPO, kvad::quant::Precision::F32) {
+    // Its blocks on the GPU where there is one, in f16: 27 times less work
+    // than the CPU's for a live session, and the same turns
+    // (`docs/live-speakers.md`).
+    #[cfg(feature = "gpu")]
+    let found = kvad_gpu::diarize::cached(kvad_gpu::speech::DENSE, None);
+    #[cfg(not(feature = "gpu"))]
+    let found = Nemotron::cached(REPO, kvad::quant::Precision::F32);
+    let model = match found {
         None => return Err(Fail::bad(format!("speakers need {REPO}, which this server does not have: `kvad pull {REPO}`"))),
         Some(Err(e)) => return Err(Fail::internal(format!("{REPO}: {e}"))),
         Some(Ok(m)) => std::sync::Arc::new(m),

@@ -134,19 +134,19 @@ impl Attn {
     }
 }
 
-struct Mlp {
+pub(crate) struct Mlp {
     fc1: Linear,
     fc2: Linear,
 }
 
 impl Mlp {
-    fn load(cx: &Ctx<'_>, r: &Reader<'_>, d: usize, ffn: usize) -> Res<Mlp> {
+    pub(crate) fn load(cx: &Ctx<'_>, r: &Reader<'_>, d: usize, ffn: usize) -> Res<Mlp> {
         Ok(Mlp { fc1: Linear::load(cx, r, "fc1", d, ffn, true)?, fc2: Linear::load(cx, r, "fc2", ffn, d, true)? })
     }
 
     /// `x` in the matrices' dtype, `dt`, and the answer in f32, for the
     /// residual stream.
-    fn forward(&self, x: &Tensor, dt: DType) -> candle_core::Result<Tensor> {
+    pub(crate) fn forward(&self, x: &Tensor, dt: DType) -> candle_core::Result<Tensor> {
         // The exact GELU, through `erf`; GPT-2's tanh one differs by 5e-4.
         let h = crate::grad::gelu_erf(&self.fc1.forward_in(x, dt)?)?;
         self.fc2.forward_in(&h, DType::F32)
@@ -156,19 +156,19 @@ impl Mlp {
 /// A LayerNorm, in f32 whatever the matrices are in: it reads the residual
 /// stream, which is f32 (see [`GpuWhisper`]), and answers in the matrices'
 /// dtype for the projection after it.
-struct Norm {
+pub(crate) struct Norm {
     w: Tensor,
     b: Tensor,
 }
 
 impl Norm {
     /// From `r`, a reader in f32.
-    fn load(device: &Device, r: &Reader<'_>, name: &str, d: usize) -> Res<Norm> {
+    pub(crate) fn load(device: &Device, r: &Reader<'_>, name: &str, d: usize) -> Res<Norm> {
         let r = r.pp(name);
         Ok(Norm { w: r.get(d, "weight")?.to_device(device)?, b: r.get(d, "bias")?.to_device(device)? })
     }
 
-    fn forward(&self, x: &Tensor, dt: DType) -> candle_core::Result<Tensor> {
+    pub(crate) fn forward(&self, x: &Tensor, dt: DType) -> candle_core::Result<Tensor> {
         crate::grad::layer_norm(&x.contiguous()?, &self.w, &self.b, EPS)?.to_dtype(dt)
     }
 }

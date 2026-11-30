@@ -124,16 +124,22 @@ pub struct Labels {
 /// The most of a word's time its speaker is judged by, in seconds.
 const LONGEST_WORD: f64 = 1.0;
 
-/// The stream's sizes, in 80 ms steps: a run scores 25 (2 s), reading
-/// seven after them. The card's 1.04 s setting (6 and 7) costs the CPU more
-/// than a second a second of audio; this, a third (`docs/live-speakers.md`).
-pub const LIVE_CHUNK: usize = 25;
-pub const LIVE_RIGHT: usize = 7;
+/// The stream's sizes, in 80 ms steps: a run scores `chunk`, reading
+/// seven more after it. With the blocks on a GPU, six: the card's 1.04 s
+/// setting, about a twentieth of the GPU's time. On the CPU that setting
+/// costs more than a second a second of audio, so 25 (2 s), a third
+/// (`docs/live-speakers.md`).
+pub fn live_sizes(model: &super::nemotron::Nemotron) -> (usize, usize) {
+    (if model.encoded_elsewhere() { 6 } else { 25 }, 7)
+}
 
 impl Labels {
     pub fn new(model: &super::nemotron::Nemotron) -> Labels {
         Labels {
-            stream: model.stream(LIVE_CHUNK, LIVE_RIGHT),
+            stream: {
+                let (chunk, right) = live_sizes(model);
+                model.stream(chunk, right)
+            },
             speakers: model.config.speakers,
             probs: Vec::new(),
             waiting: Default::default(),

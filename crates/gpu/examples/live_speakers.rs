@@ -17,7 +17,8 @@
 //!    a word settled its label came, and with `--words` (`dialogue.py`'s
 //!    JSON), the word diarization error rate against the reference's words.
 //!
-//! `KVAD_THREADS` sets the stream's threads, `NEMOTRON=q8` its precision,
+//! `KVAD_THREADS` sets the stream's threads, `NEMOTRON=q8` its precision
+//! on the CPU, `NEMOTRON=gpu-f16` (or `gpu-f32`, `gpu-q8`) its blocks on the GPU,
 //! and `--alone` stops after the first part.
 use kvad::quant::Precision;
 use kvad::speech::mel::SAMPLE_RATE;
@@ -68,15 +69,20 @@ fn main() -> Res<()> {
     let samples = audio::from_wav(&std::fs::read(wav)?)?;
     let reference = score::rttm(&std::fs::read_to_string(rttm)?)?;
     let seconds = samples.len() as f64 / SAMPLE_RATE as f64;
-    let precision = std::env::var("NEMOTRON").ok().and_then(|p| Precision::parse(&p)).unwrap_or(Precision::F32);
-    let model = Nemotron::cached(nemotron::REPO, precision).ok_or("Nemotron is not in the cache: kvad pull nvidia/Nemotron-3-Diarization")??;
+    let asked = std::env::var("NEMOTRON").unwrap_or_default();
+    let missing = "Nemotron is not in the cache: kvad pull nvidia/Nemotron-3-Diarization";
+    let model = match asked.strip_prefix("gpu-") {
+        Some("q8") => kvad_gpu::diarize::cached(candle_core::DType::F32, Some(candle_core::quantized::GgmlDType::Q8_0)).ok_or(missing)??,
+        Some(p) => kvad_gpu::diarize::cached(kvad_gpu::model::parse_dtype(p).ok_or("gpu-f32, gpu-f16, gpu-bf16 or gpu-q8")?, None).ok_or(missing)??,
+        None => Nemotron::cached(nemotron::REPO, Precision::parse(&asked).unwrap_or(Precision::F32)).ok_or(missing)??,
+    };
     let s = model.config.speakers;
     println!("{wav}: {seconds:.1} s, {} reference turns; {}", reference.len(), model.summary());
 
     // 1. The stream alone.
     let t0 = Instant::now();
     let offline = model.diarize(&samples, &mut |_, _| {});
-    println!("\noffline: {:.2} s of work a second of audio   {}", t0.elapsed().as_secs_f64() / seconds, der(&reference, &offline, s));
+    println!("\noffline: {:.3} s of work a second of audio   {}", t0.elapsed().as_secs_f64() / seconds, der(&reference, &offline, s));
     println!("\nstream alone, a second pushed at a time (ms a push: min/median/p90/max):");
     let c = &model.config;
     let sizes = [(6, 7, c.stream_fifo, c.stream_update), (13, 7, c.stream_fifo, c.stream_update), (25, 7, c.stream_fifo, c.stream_update), (13, 7, 40, 40), (25, 7, 40, 40), (13, 7, 0, 13)];

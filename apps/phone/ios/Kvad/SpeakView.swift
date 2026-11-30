@@ -329,7 +329,7 @@ struct SpeakSettings: View {
             Section {
                 Toggle("Speakers", isOn: $model.speakSpeakers)
             } footer: {
-                Text("When a take is transcribed again, say who says what: A, B, … in the order they first speak, up to eight. The live text has none, since speakers are told apart once the whole take is heard.")
+                Text("Say who says what: A, B, … in the order they first speak, up to eight. Live, each turn shows under its speaker a moment after its words settle; a take transcribed again has them found once more, with all of it heard.")
             }
             Section {
                 Picker("Microphone", selection: $model.speakRoom) {

@@ -232,9 +232,10 @@ impl Model for Script {
         seq.extend_from_slice(tokens);
         Ok(rows.iter().map(|&r| self.next(&seq[..before + r + 1], seconds)).collect())
     }
-    /// Not asked: a live session times no words.
-    fn attention(&self, _: &[u32], _: &Heard, _: &[(usize, usize)]) -> Res<Vec<f32>> {
-        Err("the script times no words".into())
+    /// Every head looking everywhere at once: times that mean nothing, for
+    /// a session that times its words to have some.
+    fn attention(&self, tokens: &[u32], _: &Heard, heads: &[(usize, usize)]) -> Res<Vec<f32>> {
+        Ok(vec![1.0 / 1500.0; heads.len() * tokens.len() * 1500])
     }
     fn within(&self, work: &mut (dyn FnMut() + Send)) {
         work()

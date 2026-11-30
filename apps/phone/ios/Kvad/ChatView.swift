@@ -102,7 +102,7 @@ struct BubbleView: View {
                     if bubble.text.isEmpty && bubble.streaming {
                         Text("…")
                     } else {
-                        Text(bubble.text + (bubble.streaming ? " ●" : ""))
+                        MarkdownText(source: bubble.text + (bubble.streaming ? " ●" : ""))
                     }
                 }
                 .padding(.top, 3)
@@ -111,6 +111,77 @@ struct BubbleView: View {
             }
             .padding(.horizontal, 16)
         }
+    }
+}
+
+/// A reply's markdown: SwiftUI's parser does the inline marks (bold, italic,
+/// code, links); headings, lists, quotes and code fences are taken by line.
+struct MarkdownText: View {
+    let source: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(Self.blocks(source).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .code(let code):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(code).font(.system(.callout, design: .monospaced)).padding(10)
+                    }
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                case .heading(let level, let text):
+                    Text(Self.inline(text)).font(level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
+                case .item(let marker, let text):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(marker).monospacedDigit()
+                        Text(Self.inline(text))
+                    }
+                case .quote(let text):
+                    Text(Self.inline(text)).foregroundStyle(.secondary)
+                        .padding(.leading, 10)
+                        .overlay(alignment: .leading) { Rectangle().fill(.secondary.opacity(0.4)).frame(width: 3) }
+                case .paragraph(let text):
+                    Text(Self.inline(text))
+                }
+            }
+        }
+    }
+
+    enum Block { case code(String), heading(Int, String), item(String, String), quote(String), paragraph(String) }
+
+    static func inline(_ s: String) -> AttributedString {
+        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    }
+
+    static func blocks(_ s: String) -> [Block] {
+        var out: [Block] = []
+        var para: [String] = []
+        var code: [String]? = nil  // non-nil inside a fence; an unclosed one (still streaming) shows as code
+        func flush() { if !para.isEmpty { out.append(.paragraph(para.joined(separator: "\n"))); para = [] } }
+        for line in s.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if code != nil {
+                if t.hasPrefix("```") { out.append(.code(code!.joined(separator: "\n"))); code = nil } else { code!.append(line) }
+                continue
+            }
+            if t.hasPrefix("```") { flush(); code = []; continue }
+            if t.isEmpty { flush(); continue }
+            if let h = t.firstIndex(where: { $0 != "#" }), (1...6).contains(t.distance(from: t.startIndex, to: h)), t[h] == " " {
+                flush(); out.append(.heading(t.distance(from: t.startIndex, to: h), String(t[h...]).trimmingCharacters(in: .whitespaces))); continue
+            }
+            if t.hasPrefix("> ") { flush(); out.append(.quote(String(t.dropFirst(2)))); continue }
+            let indent = String(repeating: "  ", count: (line.count - line.drop(while: { $0 == " " }).count) / 2)
+            if t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("+ ") {
+                flush(); out.append(.item(indent + "•", String(t.dropFirst(2)))); continue
+            }
+            if let dot = t.firstIndex(where: { !$0.isNumber }), dot > t.startIndex,
+               t[dot] == "." || t[dot] == ")", t[t.index(after: dot)...].hasPrefix(" ") {
+                flush(); out.append(.item(indent + t[...dot], String(t[t.index(dot, offsetBy: 2)...]))); continue
+            }
+            para.append(line)
+        }
+        if let code { out.append(.code(code.joined(separator: "\n"))) }
+        flush()
+        return out
     }
 }
 

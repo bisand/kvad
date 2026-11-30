@@ -34,6 +34,18 @@
 //! it began, in the folder the app gives. The app makes that folder, with
 //! its protection class and its backups setting; the files take the
 //! folder's class.
+//!
+//! **Sync.** The server keeps takes too (`/api/takes`, kvad-serve's
+//! `takes.rs`), so that the web page has the phone's and the phone the web
+//! page's. Every listing is followed by a [`sync`] with the server (the app
+//! lists the takes again when one ends or is transcribed again): a take only here is
+//! sent, recording and all; a take only there is fetched; a take on both
+//! goes whichever way its `updated`, the millisecond of its last change,
+//! says is later. A take sent once is marked `synced`, so that one gone
+//! from the server since was deleted elsewhere, and goes here too. One
+//! deleted here leaves `<id>.deleted` until the server has heard of it. A
+//! take fetched whose recording is not a WAV, as one sent to the web page
+//! as an MP3, names its file in its JSON's `file`.
 
 use crate::api::{Refused, Server, Socket};
 use crate::level::Level;
@@ -320,48 +332,36 @@ impl Speak {
         (self.emit)(event("speak_cancelled", json!({ "id": take.id })));
     }
 
-    /// Every take in `folder`, newest first. A take with no JSON beside its
-    /// WAV is one the app was stopped in the middle of: its header is put
-    /// right and it is listed as not transcribed.
-    pub fn takes(&self, folder: &str) {
+    /// Every take in `folder`, newest first, and then a [`sync`] with the
+    /// server, which sends the list again if it changed anything.
+    pub fn takes(&self, server: Option<Server>, folder: &str) {
         let recording = self.take.lock().unwrap().as_ref().map(|t| t.id.clone());
-        let mut list: Vec<Value> = Vec::new();
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
-            if path.extension().and_then(|e| e.to_str()) != Some("wav") || Some(&id) == recording.as_ref() {
-                continue;
-            }
-            let meta = path.with_extension("json");
-            let kept = std::fs::read(&meta).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            list.push(match kept {
-                Some(v) => v,
-                None => {
-                    let samples = std::fs::metadata(&path).map(|m| m.len().saturating_sub(HEADER) / 2).unwrap_or(0);
-                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
-                        let _ = f.write_all_at(&header(samples), 0);
-                    }
-                    let started = id.parse::<u64>().map(|ms| ms / 1000).unwrap_or(0);
-                    let v = record(&id, started, samples, "", "", "", "", "", None);
-                    let _ = std::fs::write(&meta, v.to_string());
-                    v
-                }
-            });
+        (self.emit)(event("takes", json!({ "takes": listed(Path::new(folder), recording.as_deref()) })));
+        if let Some(server) = server {
+            sync(self.emit.clone(), server, PathBuf::from(folder), recording);
         }
-        list.sort_by(|a, b| b["id"].as_str().unwrap_or("").cmp(a["id"].as_str().unwrap_or("")).then(b["started"].as_u64().cmp(&a["started"].as_u64())));
-        (self.emit)(event("takes", json!({ "takes": list })));
     }
 
     /// Deletes take `id` in `folder`, its audio and its transcript.
-    pub fn delete(&self, folder: &str, id: &str) {
+    /// Deletes take `id` here and, through a [`sync`], on the server: the
+    /// `<id>.deleted` left behind says so until the server has heard.
+    pub fn delete(&self, server: Option<Server>, folder: &str, id: &str) {
         if !plain(id) || self.take.lock().unwrap().as_ref().is_some_and(|t| t.id == id) {
             return (self.emit)(event("error", json!({ "error": "That take cannot be deleted now." })));
         }
-        let folder = Path::new(folder);
-        let _ = std::fs::remove_file(folder.join(format!("{id}.wav")));
-        let _ = std::fs::remove_file(folder.join(format!("{id}.json")));
-        let _ = std::fs::remove_file(folder.join(format!("{id}.log")));
+        let dir = Path::new(folder);
+        // Only a take the server has needs it told.
+        let synced = std::fs::read(dir.join(format!("{id}.json"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["synced"] == true);
+        if synced {
+            let _ = std::fs::write(dir.join(format!("{id}.deleted")), b"");
+        }
+        let _ = std::fs::remove_file(audio_of(dir, id));
+        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+        let _ = std::fs::remove_file(dir.join(format!("{id}.log")));
         (self.emit)(event("take_deleted", json!({ "id": id })));
+        if let Some(server) = server {
+            sync(self.emit.clone(), server, dir.to_path_buf(), None);
+        }
     }
 
     /// Take `id` transcribed again, whole, by `model` on the file endpoint:
@@ -373,7 +373,7 @@ impl Speak {
         if !plain(id) || self.take.lock().unwrap().as_ref().is_some_and(|t| t.id == id) {
             return fail("That take cannot be sent now.");
         }
-        let wav = Path::new(folder).join(format!("{id}.wav"));
+        let wav = audio_of(Path::new(folder), id);
         if !wav.exists() {
             return fail("That take is not on this phone.");
         }
@@ -385,7 +385,8 @@ impl Speak {
             let kept = std::fs::read(wav.with_extension("json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
             let pauses = match kept.as_ref().and_then(|v| v["pauses"].as_array()) {
                 Some(p) => p.iter().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect(),
-                None => Quiet::of_file(&wav),
+                None if wav.extension().is_some_and(|e| e == "wav") => Quiet::of_file(&wav),
+                None => Vec::new(),
             };
             let result = server.transcribe(&wav, &model, &language, &pauses, speakers, &stop, |piece| emit(event("retranscribe_piece", json!({ "id": id, "text": piece }))));
             match result {
@@ -397,6 +398,7 @@ impl Speak {
                     v["model"] = model.into();
                     v["language"] = language.into();
                     v["server"] = server.name().into();
+                    v["updated"] = now_ms().into();
                     match std::fs::write(&meta, v.to_string()) {
                         Ok(()) => emit(event("retranscribe_done", json!({ "take": v }))),
                         Err(e) => emit(event("retranscribe_failed", json!({ "id": id, "error": format!("The transcript could not be kept: {e}") }))),
@@ -434,12 +436,180 @@ fn record(id: &str, started: u64, samples: u64, model: &str, language: &str, tex
         "text": text,
         "how": how,
         "server": server,
+        "updated": now_ms(),
     });
     if let Some(pauses) = pauses {
         let hundredths = |x: f64| (x * 100.0).round() / 100.0;
         v["pauses"] = pauses.iter().map(|&(a, b)| [hundredths(a), hundredths(b)]).collect::<Vec<_>>().into();
     }
     v
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// What a take's recording may be kept as: the phone's own WAV, or what a
+/// take sent to the web page was.
+const AUDIO: [&str; 8] = ["wav", "mp3", "m4a", "ogg", "webm", "flac", "mp4", "mov"];
+
+/// Take `id`'s recording in `folder`: its JSON's `file`, or its WAV.
+fn audio_of(folder: &Path, id: &str) -> PathBuf {
+    let kept = std::fs::read(folder.join(format!("{id}.json"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    match kept.as_ref().and_then(|v| v["file"].as_str()).filter(|f| AUDIO.iter().any(|e| *f == format!("{id}.{e}"))) {
+        Some(file) => folder.join(file),
+        None => folder.join(format!("{id}.wav")),
+    }
+}
+
+/// Every take in `folder` but `recording`, newest first. A WAV with no JSON
+/// beside it is one the app was stopped in the middle of: its header is put
+/// right and it is listed as not transcribed.
+fn listed(folder: &Path, recording: Option<&str>) -> Vec<Value> {
+    let mut list: Vec<Value> = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !AUDIO.contains(&ext) || !plain(&id) || Some(id.as_str()) == recording || folder.join(format!("{id}.deleted")).exists() {
+            continue;
+        }
+        let meta = path.with_extension("json");
+        let kept = std::fs::read(&meta).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        list.push(match kept {
+            Some(v) => v,
+            None if ext != "wav" => continue,
+            None => {
+                let samples = std::fs::metadata(&path).map(|m| m.len().saturating_sub(HEADER) / 2).unwrap_or(0);
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = f.write_all_at(&header(samples), 0);
+                }
+                let started = id.parse::<u64>().map(|ms| ms / 1000).unwrap_or(0);
+                let mut v = record(&id, started, samples, "", "", "", "", "", None);
+                v["updated"] = 0.into();
+                let _ = std::fs::write(&meta, v.to_string());
+                v
+            }
+        });
+    }
+    list.sort_by(|a, b| b["id"].as_str().unwrap_or("").cmp(a["id"].as_str().unwrap_or("")).then(b["started"].as_u64().cmp(&a["started"].as_u64())));
+    list
+}
+
+/// Whether a sync is under way: one at a time.
+static SYNCING: AtomicBool = AtomicBool::new(false);
+
+/// The takes in `folder` and on `server` made the same (see *Sync* above),
+/// on a thread of its own; the app is sent the list again if anything here
+/// changed. `recording`, a take still being recorded, is left alone.
+pub fn sync(emit: Emit, server: Server, folder: PathBuf, recording: Option<String>) {
+    if SYNCING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = sync_with(&server, &folder, recording.as_deref());
+        SYNCING.store(false, Ordering::Release);
+        match result {
+            Ok(true) => emit(event("takes", json!({ "takes": listed(&folder, recording.as_deref()) }))),
+            Ok(false) => {}
+            Err(e) => emit(event("takes_sync_failed", json!({ "error": e }))),
+        }
+    });
+}
+
+/// One sync, as [`sync`] describes: whether anything here changed.
+fn sync_with(server: &Server, folder: &Path, recording: Option<&str>) -> Result<bool, String> {
+    let mut changed = false;
+    // Deleted here first, so that a take deleted is not fetched again.
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).filter(|id| plain(id)) else { continue };
+        if path.extension().and_then(|e| e.to_str()) == Some("deleted") && server.delete_take(id).is_ok() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let remote = server.takes()?;
+    let there = |id: &str| remote.iter().find(|r| r["id"].as_str() == Some(id));
+    let mut here: HashSet<String> = HashSet::new();
+    for local in listed(folder, recording) {
+        let Some(id) = local["id"].as_str().map(str::to_string) else { continue };
+        here.insert(id.clone());
+        let meta = folder.join(format!("{id}.json"));
+        let audio = audio_of(folder, &id);
+        let mut mine = local.clone();
+        match there(&id) {
+            // Sent before and gone from there since: deleted elsewhere.
+            None if local["synced"].as_bool() == Some(true) => {
+                let _ = std::fs::remove_file(&audio);
+                let _ = std::fs::remove_file(&meta);
+                let _ = std::fs::remove_file(folder.join(format!("{id}.log")));
+                changed = true;
+                continue;
+            }
+            None => {
+                if mine["updated"].as_u64().unwrap_or(0) == 0 {
+                    mine["updated"] = now_ms().into();
+                }
+                server.put_take(&id, &upload(&mine))?;
+                server.put_take_audio(&id, &audio)?;
+            }
+            Some(theirs) => {
+                let (ours, its) = (mine["updated"].as_u64().unwrap_or(0), theirs["updated"].as_u64().unwrap_or(0));
+                if ours > its {
+                    server.put_take(&id, &upload(&mine))?;
+                } else if its > ours {
+                    let whole = server.take(&id)?;
+                    for k in ["started", "seconds", "model", "language", "text", "how", "server", "pauses", "updated"] {
+                        if !whole[k].is_null() {
+                            mine[k] = whole[k].clone();
+                        }
+                    }
+                    changed = true;
+                }
+                if theirs["audio"].is_null() && audio.exists() {
+                    server.put_take_audio(&id, &audio)?;
+                }
+            }
+        }
+        if mine != local || mine["synced"].as_bool() != Some(true) {
+            mine["synced"] = true.into();
+            std::fs::write(&meta, mine.to_string()).map_err(|e| format!("The take could not be kept: {e}"))?;
+        }
+    }
+    // Made elsewhere: fetched, recording first, so that a take listed here
+    // always has its sound.
+    for theirs in &remote {
+        let Some(id) = theirs["id"].as_str().filter(|id| plain(id) && !here.contains(*id) && Some(*id) != recording) else { continue };
+        let Some(ext) = theirs["audio"].as_str().filter(|e| AUDIO.contains(e)) else { continue };
+        if folder.join(format!("{id}.deleted")).exists() {
+            continue;
+        }
+        let file = folder.join(format!("{id}.{ext}"));
+        server.take_audio_to(id, &file)?;
+        let mut v = server.take(id)?;
+        v.as_object_mut().map(|o| {
+            o.retain(|k, _| ["id", "started", "seconds", "model", "language", "text", "how", "server", "pauses", "updated"].contains(&k.as_str()));
+        });
+        if ext != "wav" {
+            v["file"] = format!("{id}.{ext}").into();
+        }
+        v["synced"] = true.into();
+        std::fs::write(folder.join(format!("{id}.json")), v.to_string()).map_err(|e| format!("The take could not be kept: {e}"))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// What of a take's JSON goes to the server: what it keeps, not what only
+/// this phone needs.
+fn upload(v: &Value) -> Value {
+    let mut out = json!({});
+    for k in ["started", "seconds", "model", "language", "text", "how", "server", "pauses", "updated"] {
+        if !v[k].is_null() {
+            out[k] = v[k].clone();
+        }
+    }
+    out
 }
 
 /// A WAV header for `samples` of 16 kHz mono 16-bit PCM.

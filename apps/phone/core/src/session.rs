@@ -111,8 +111,8 @@ impl Session {
             "speak_start" => self.speak.start(self.server(), &text("model"), &text("language"), &text("folder"), args["level"].as_bool().unwrap_or(false)),
             "speak_stop" => self.speak.stop(),
             "speak_cancel" => self.speak.cancel(),
-            "takes" => self.speak.takes(&text("folder")),
-            "take_delete" => self.speak.delete(&text("folder"), &text("id")),
+            "takes" => self.speak.takes(self.server(), &text("folder")),
+            "take_delete" => self.speak.delete(self.server(), &text("folder"), &text("id")),
             "retranscribe" => self.speak.retranscribe(self.server(), &text("folder"), &text("id"), &text("model"), &text("language"), args["speakers"].as_bool().unwrap_or(false)),
             other => (self.emit)(event("error", json!({ "error": format!("No command is called {other}.") }))),
         }

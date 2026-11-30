@@ -4,15 +4,19 @@
   // somebody speaks.
   import { transcribe, LANGUAGES, clock } from "../lib/transcribe.svelte.js";
   import { live } from "../lib/live.svelte.js";
+  import { takes } from "../lib/takes.svelte.js";
   import { models, humanBytes } from "../lib/models.svelte.js";
   import Suggested from "../lib/components/Suggested.svelte";
   import { navigate } from "../lib/router.svelte.js";
   import Icon from "../lib/components/Icon.svelte";
+  import { toasts } from "../lib/toasts.svelte.js";
 
   const WARN = "M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z";
   const FILE = "M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z";
   const COPY = "M8 8h12v12H8zM4 16V4h12";
   const DOWNLOAD = "M12 3v12M7 10l5 5 5-5M5 21h14";
+  const LIST = "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01";
+  const TRASH = "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6";
   const MIC = "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3";
 
   $effect(() => {
@@ -71,11 +75,37 @@
   // Live text has no speakers: they are told apart once all of it is heard,
   // so the take goes to the file side whole, as the phone's Transcribe again.
   function speakersOfLive() {
-    t.choose(l.recording());
-    t.model = l.chosen?.id ?? t.model;
-    t.speakers = true;
-    t.mode = "file";
-    t.start();
+    l.again(undefined, true);
+  }
+
+  // The takes kept, the phone's among them.
+  $effect(() => {
+    if (t.mode === "kept") takes.refresh();
+  });
+  const k = $derived(takes);
+  const opened = $derived(k.open);
+  const when = (secs) => new Date(secs * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+  /** An opened take heard again whole, with the file side's settings, its
+   *  transcript replacing the one it has. */
+  async function again(take) {
+    try {
+      const file = await k.recording(take);
+      t.choose(file);
+      t.key = take.id;
+      if (take.language && !t.language) t.language = take.language;
+      t.mode = "file";
+      t.start();
+    } catch (e) {
+      t.error = e.message;
+    }
+  }
+
+  function copyOpened() {
+    navigator.clipboard.writeText(opened.text).then(
+      () => toasts.success("Copied the text."),
+      (e) => toasts.error(`The browser would not copy it (${e.message}).`),
+    );
   }
 
   const busy = $derived(t.running || l.running);
@@ -99,6 +129,9 @@
     </button>
     <button role="tab" class="tab" class:tab-active={t.mode === "microphone"} disabled={busy} onclick={() => (t.mode = "microphone")}>
       <Icon path={MIC} size={14} class="me-1.5" /> The microphone
+    </button>
+    <button role="tab" class="tab" class:tab-active={t.mode === "kept"} disabled={busy} onclick={() => (t.mode = "kept")}>
+      <Icon path={LIST} size={14} class="me-1.5" /> Transcripts
     </button>
   </div>
 
@@ -132,11 +165,22 @@
           placeholder="Optional: names and spellings to expect — Grieg, Kygo, Bodø"
         ></textarea>
       </label>
+      <label class="label text-sm">
+        <input type="checkbox" class="checkbox checkbox-sm" bind:checked={l.timestamps} disabled={l.running} />
+        Timestamps
+      </label>
+      <label class="label text-sm">
+        <input type="checkbox" class="checkbox checkbox-sm" bind:checked={l.speakers} disabled={l.running} />
+        Speakers
+      </label>
       <p class="text-xs opacity-60">
         The words come back while you speak. Grey is the Whisper's guess so far; a word turns
         black once two guesses in a row agree on it, and does not change after. A small Whisper
-        on the GPU keeps up best: it shows a word about half a second after it is said. The
-        sound goes to the server as you speak, and none of it is kept there.
+        on the GPU keeps up best: it shows a word about half a second after it is said. When you
+        stop, the take is kept with its sound, under Transcripts here and on the phone. With
+        timestamps or speakers it is then heard again whole: each sentence timed, a paragraph
+        wherever the Whisper heard a pause, and with speakers, who said what. That takes a while
+        for a long take, and its text replaces the live one.
       </p>
       <div class="flex items-center gap-2">
         {#if l.running}
@@ -186,6 +230,69 @@
             Find the speakers
           </button>
         </div>
+      {/if}
+    </section>
+  </div>
+  {:else if t.mode === "kept"}
+  <div class="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+    <section class="flex max-h-[40rem] flex-col gap-1 overflow-y-auto">
+      {#each k.list as take (take.id)}
+        <button
+          class="rounded-box hover:bg-base-200 flex flex-col gap-0.5 p-3 text-left"
+          class:bg-base-200={opened?.id === take.id}
+          onclick={() => k.show(take.id)}
+        >
+          <span class="text-sm font-medium">{when(take.started)} · {at(take.seconds)}</span>
+          <span class="line-clamp-2 text-xs opacity-70">{take.preview || (take.how ? "Nothing was said." : "Not transcribed yet.")}</span>
+        </button>
+      {:else}
+        <p class="text-sm opacity-60">
+          {k.loaded ? "Nothing kept yet. What you transcribe here or on the phone is kept here." : "Loading…"}
+        </p>
+      {/each}
+    </section>
+
+    <section class="bg-base-200 rounded-box flex min-h-80 flex-col gap-3 p-4">
+      {#if opened}
+        <p class="text-xs opacity-70">
+          {when(opened.started)} · {at(opened.seconds)}{#if opened.language}{" "}of {languageName(opened.language)}{/if}
+          {#if opened.how}· {opened.how === "live" ? "heard live" : "heard whole"}{/if}{#if opened.model}{" "}by {opened.model}{/if}
+        </p>
+        {#if k.audioUrl(opened)}
+          <audio controls preload="metadata" class="w-full" src={k.audioUrl(opened)}></audio>
+        {:else}
+          <p class="text-xs opacity-60">Its recording has not reached the server yet.</p>
+        {/if}
+        {#if opened.segments?.length}
+          <div class="flex max-h-[32rem] flex-col gap-1 overflow-y-auto">
+            {#each opened.segments as s, i (i)}
+              <p class="flex gap-3 text-sm">
+                <span class="shrink-0 font-mono text-xs leading-5 opacity-50">{at(s.start)}</span>
+                <span>{#if s.speaker}<b class="mr-1">{s.speaker}:</b>{/if}{s.text.trim()}</span>
+              </p>
+            {/each}
+          </div>
+        {:else}
+          <p class="max-h-[32rem] overflow-y-auto leading-relaxed whitespace-pre-line">{opened.text}</p>
+        {/if}
+        <div class="mt-auto flex flex-wrap items-center gap-1 pt-2">
+          <button class="btn btn-sm" onclick={copyOpened} disabled={!opened.text}>
+            <Icon path={COPY} size={14} /> Copy text
+          </button>
+          {#if opened.audio}
+            <button class="btn btn-sm" onclick={() => again(opened)} disabled={busy} title="Hear it again whole, with the settings under A recording">
+              Transcribe again
+            </button>
+          {/if}
+          <button
+            class="btn btn-sm btn-ghost ms-auto"
+            onclick={() => confirm("Delete this take, its recording and its text, here and on the phone?") && k.remove(opened.id)}
+          >
+            <Icon path={TRASH} size={14} /> Delete
+          </button>
+        </div>
+      {:else}
+        <p class="m-auto text-sm opacity-60">Choose a take to read it and hear it.</p>
       {/if}
     </section>
   </div>
@@ -276,8 +383,8 @@
         With timestamps the Whisper times each sentence, and the transcript can be saved as
         subtitles; without, each 30-second window is one piece. The model's own language is the
         one its checkpoint names, or else detected from the first window. The prompt is read as
-        what was said just before the recording, so its spellings carry over. Nothing is kept on
-        the server. Speakers are told apart once the whole recording is heard, up to eight of
+        what was said just before the recording, so its spellings carry over. The transcript is
+        kept with its recording, under Transcripts. Speakers are told apart once the whole recording is heard, up to eight of
         them, named A, B, … in the order they first speak.
       </p>
 

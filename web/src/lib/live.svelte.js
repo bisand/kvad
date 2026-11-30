@@ -9,12 +9,18 @@
 // text as it is, and the partial greyed after it.
 //
 // Stopping is a commit: what is still a partial is settled, the server sends
-// `completed`, and then the socket is closed. Nothing is kept on the server;
-// the text lives here until the next session.
+// `completed`, and then the socket is closed. The session keeps nothing on
+// the server, so the page keeps the take: its sound and its text go to
+// `/api/takes` (`takes.svelte.js`). With timestamps or speakers asked for,
+// the recording is then heard again whole on the file side, which times its
+// sentences (and so breaks paragraphs where Whisper heard a gap) and tells
+// the speakers apart, and that text replaces the live one.
 
 import { models } from "./models.svelte.js";
 import { toasts } from "./toasts.svelte.js";
 import { kept, keep } from "./kept.js";
+import { takes } from "./takes.svelte.js";
+import { transcribe } from "./transcribe.svelte.js";
 
 /** What the worklet does, as a string: it is loaded from a Blob, so the
  *  build needs no second entry point for it. */
@@ -123,6 +129,25 @@ class Live {
   }
   language = $state("");
   prompt = $state("");
+  /** Hear the take again whole once it stops: timed, and with speakers. */
+  #timestamps = $state(kept("live.timestamps") !== "false");
+  get timestamps() {
+    return this.#timestamps;
+  }
+  set timestamps(on) {
+    this.#timestamps = on;
+    keep("live.timestamps", String(on));
+  }
+  #speakers = $state(kept("live.speakers") === "true");
+  get speakers() {
+    return this.#speakers;
+  }
+  set speakers(on) {
+    this.#speakers = on;
+    keep("live.speakers", String(on));
+  }
+  /** The take's name on the server: the millisecond it began. */
+  key = $state(null);
 
   /** "loading", "opening", "listening", "stopping", or null. */
   phase = $state(null);
@@ -182,6 +207,7 @@ class Live {
     this.error = null;
     this.language_heard = null;
     this.startedAt = null;
+    this.key = null;
     this.#quiet = new Quiet();
     this.#brokeTo = 0;
     this.#pcm = [];
@@ -219,6 +245,7 @@ class Live {
       source.connect(node);
       this.phase = "listening";
       this.startedAt = Date.now();
+      this.key = String(this.startedAt);
     } catch (e) {
       this.error = e.name === "NotAllowedError" ? "The browser was not allowed to use the microphone." : e.message;
       this.#release();
@@ -265,7 +292,10 @@ class Live {
           case "conversation.item.input_audio_transcription.completed":
             this.partial = "";
             this.language_heard = e.kvad?.language ?? null;
-            if (this.phase === "stopping") this.#finish();
+            if (this.phase === "stopping") {
+              this.#finish();
+              this.#keep(target);
+            }
             break;
           case "error":
             this.error = e.error?.message ?? "The server failed.";
@@ -304,6 +334,39 @@ class Live {
     } catch (e) {
       toasts.error(`The browser would not copy it (${e.message}).`);
     }
+  }
+
+  /** The take, kept with its sound; then heard again whole if asked. */
+  async #keep(model) {
+    if (!this.key || !this.sent) return;
+    const recording = this.recording();
+    const meta = {
+      started: Math.floor(this.startedAt / 1000),
+      seconds: this.sent,
+      model,
+      language: this.language_heard ?? "",
+      text: this.text,
+      how: "live",
+      pauses: this.#quiet.pauses.map(([a, b]) => [Math.round(a / 160) / 100, Math.round(b / 160) / 100]),
+    };
+    const kept = await takes.save(this.key, meta, recording);
+    if (kept && (this.timestamps || this.speakers)) this.again(recording);
+  }
+
+  /** The take heard again whole, on the file side, into the same take. */
+  again(recording = this.recording(), speakers = this.speakers) {
+    const t = transcribe;
+    if (t.running) return;
+    t.choose(recording);
+    t.key = this.key;
+    t.model = this.chosen?.id ?? t.model;
+    t.language = this.language;
+    t.prompt = this.prompt;
+    t.task = "transcribe";
+    t.timestamps = true;
+    t.speakers = speakers;
+    t.mode = "file";
+    t.start();
   }
 
   /** What was said, as a WAV: the live session keeps no audio, so who

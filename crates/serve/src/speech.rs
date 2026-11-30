@@ -42,7 +42,8 @@
 //!
 //! Nothing is kept: neither the recording nor what was said in it. An image
 //! or a video is something somebody made and comes back for; a transcript is
-//! the answer to a request.
+//! the answer to a request. A client that wants it kept says so, and sends
+//! it to `/api/takes` (`takes.rs`), as the web page and the phone do.
 //!
 //! `temperature` is OpenAI's: 0, or none, is greedy with the fallback to
 //! warmer temperatures for a window that fails, and anything above is the

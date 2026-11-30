@@ -558,7 +558,7 @@ final class AppModel {
     }
 
     func audioURL(_ take: Take) -> URL {
-        Self.takesFolder.appendingPathComponent("\(take.id).wav")
+        Self.takesFolder.appendingPathComponent(take.file ?? "\(take.id).wav")
     }
 
     // MARK: What the core says
@@ -773,6 +773,8 @@ final class AppModel {
             takes.insert(take, at: 0)
             settled = ""
             partial = ""
+            // Listed again, which sends it to the server (core's speak::sync).
+            loadTakes()
         case let .speakFailed(e, kept):
             release("take")
             if recording == .on || recording == .starting { microphone.stop() }
@@ -796,6 +798,7 @@ final class AppModel {
             release(take.id)
             again[take.id] = nil
             if let i = takes.firstIndex(where: { $0.id == take.id }) { takes[i] = take }
+            loadTakes()
         case let .retranscribeFailed(id, e):
             release(id)
             again[id] = nil

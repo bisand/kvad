@@ -74,6 +74,7 @@ mod secret;
 mod settings;
 mod speech;
 mod storage;
+mod takes;
 mod watching;
 mod training;
 mod tuning;

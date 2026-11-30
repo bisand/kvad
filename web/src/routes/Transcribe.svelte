@@ -72,8 +72,8 @@
           ? "Settling the last words"
           : `Listening · ${at(l.sent)} · ${l.lag < 1 ? "under a second" : `${l.lag.toFixed(1)} s`} behind`,
   );
-  // Live text has no speakers: they are told apart once all of it is heard,
-  // so the take goes to the file side whole, as the phone's Transcribe again.
+  // Speakers found again, or for the first time, with all of it heard: the
+  // take goes to the file side whole, as the phone's Transcribe again.
   function speakersOfLive() {
     l.again(undefined, true);
   }
@@ -178,9 +178,11 @@
         black once two guesses in a row agree on it, and does not change after. A small Whisper
         on the GPU keeps up best: it shows a word about half a second after it is said. When you
         stop, the take is kept with its sound, under Transcripts here and on the phone. With
-        timestamps or speakers it is then heard again whole: each sentence timed, a paragraph
-        wherever the Whisper heard a pause, and with speakers, who said what. That takes a while
-        for a long take, and its text replaces the live one.
+        speakers, who said what is shown as you speak, a moment after the words settle, for up to
+        eight people. With timestamps or speakers the take is then heard again whole when you
+        stop: each sentence timed, a paragraph wherever the Whisper heard a pause, and the
+        speakers found once more with all of it heard. That takes a while for a long take, and
+        its text replaces the live one.
       </p>
       <div class="flex items-center gap-2">
         {#if l.running}
@@ -213,7 +215,16 @@
         </p>
       {/if}
 
-      {#if l.settled || l.partial}
+      {#if l.turns.length}
+        <div class="flex max-h-[32rem] flex-col gap-2 overflow-y-auto leading-relaxed">
+          {#each l.turns as turn, i (i)}
+            <p><b class="mr-1">{turn.speaker}:</b>{turn.text.trim()}</p>
+          {/each}
+          {#if l.unlabelled.trim() || l.partial}
+            <p><span>{l.unlabelled.trim()}</span><span class="opacity-50">{l.partial}</span></p>
+          {/if}
+        </div>
+      {:else if l.settled || l.partial}
         <p class="max-h-[32rem] overflow-y-auto leading-relaxed whitespace-pre-line">
           <span>{l.settled.trimStart()}</span><span class="opacity-50">{l.settled ? l.partial : l.partial.trimStart()}</span>
         </p>

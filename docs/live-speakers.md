@@ -237,8 +237,9 @@ not worth changing.
 
 ## Left out
 
-- **The web and phone UI.** Nothing draws the labels yet; the example
-  prints them, and a client asks with `session.kvad.speakers`.
+- **The phone's UI.** The web's mic tab draws them (its Speakers switch
+  asks for them): each settled run under its speaker as `A:`, `B:`, …,
+  and the settled text not yet labelled after them.
 - **Memory accounting**: the diarizer is held outside the resident
   models' accounting, as the offline path already holds it: ~400 MB on
   the host, whose blocks sit idle once the GPU has its own 200 MB of f16.

@@ -15,6 +15,11 @@
 // the recording is then heard again whole on the file side, which times its
 // sentences (and so breaks paragraphs where Whisper heard a gap) and tells
 // the speakers apart, and that text replaces the live one.
+//
+// With speakers asked for, the live session labels the text too, as it
+// settles: `kvad.transcription.speaker` runs, whose text joined is the
+// deltas again, so the page shows each run under its speaker and the
+// settled text not yet labelled after them.
 
 import { models } from "./models.svelte.js";
 import { toasts } from "./toasts.svelte.js";
@@ -154,6 +159,10 @@ class Live {
   /** Text settled, and the guess after it. */
   settled = $state("");
   partial = $state("");
+  /** With speakers: the runs labelled so far, a turn a speaker,
+   *  `{speaker, text}`, and the settled text after them, not yet labelled. */
+  turns = $state([]);
+  unlabelled = $state("");
   /** How far behind the voice the text is, in seconds, by the last event. */
   lag = $state(0);
   /** Seconds of audio sent. */
@@ -202,6 +211,8 @@ class Live {
     if (this.running || !chosen) return;
     this.settled = "";
     this.partial = "";
+    this.turns = [];
+    this.unlabelled = "";
     this.lag = 0;
     this.sent = 0;
     this.error = null;
@@ -263,12 +274,9 @@ class Live {
         const transcription = { model: target };
         if (this.language) transcription.language = this.language;
         if (this.prompt.trim()) transcription.prompt = this.prompt.trim();
-        socket.send(
-          JSON.stringify({
-            type: "session.update",
-            session: { type: "transcription", audio: { input: { format: { type: "audio/pcm", rate: 16000 }, transcription } } },
-          }),
-        );
+        const session = { type: "transcription", audio: { input: { format: { type: "audio/pcm", rate: 16000 }, transcription } } };
+        if (this.speakers) session.kvad = { speakers: true };
+        socket.send(JSON.stringify({ type: "session.update", session }));
       };
       socket.onmessage = (m) => {
         const e = JSON.parse(m.data);
@@ -282,7 +290,18 @@ class Live {
             const paragraph = this.settled.trim() && this.#quiet.endedBetween(this.#brokeTo, heard);
             this.#brokeTo = Math.max(this.#brokeTo, heard);
             this.settled += paragraph ? `\n\n${e.delta.trimStart()}` : e.delta;
+            this.unlabelled += e.delta;
             this.lag = e.kvad?.lag ?? this.lag;
+            break;
+          }
+          case "kvad.transcription.speaker": {
+            // The run is the start of what was not yet labelled.
+            this.unlabelled = this.unlabelled.slice(e.text.length);
+            const last = this.turns.at(-1);
+            this.turns =
+              last?.speaker === e.speaker
+                ? [...this.turns.slice(0, -1), { speaker: e.speaker, text: last.text + e.text }]
+                : [...this.turns, { speaker: e.speaker, text: e.text }];
             break;
           }
           case "kvad.transcription.partial":

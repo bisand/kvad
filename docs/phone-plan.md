@@ -169,6 +169,15 @@ the take kept on the phone are the core's. Step 1, the core, is built.
 **Phase 3: Create, and model management.** Images and videos with job
 progress over SSE. Loading and pulling models with their progress.
 
+*Images built, 2026-11-29:* the Create tab. The server's gallery, newest
+first, each image fetched once into the phone's Caches; a prompt with a
+model and a shape (square at the model's own size, or SDXL's portrait and
+landscape buckets); the rough preview step by step while the Mac draws, and
+Stop; and an image's page with how it was made, Share (and Save to Photos),
+its prompt to reuse, make another, and delete. Not done yet: videos, edits
+with a mask, LoRAs and the other knobs, and a real image model on the
+phone (checked against a scripted server).
+
 **Phase 4: the tunnel.** Pairing by QR code: the camera through a small
 `objc2` binding to AVFoundation's code scanner (in the end the Camera app's,
 then, with SwiftUI, VisionKit's in the app: below). Then iroh as a `Transport`,

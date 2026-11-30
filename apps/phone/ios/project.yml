@@ -87,6 +87,8 @@ targets:
         # with the screen off or the app in the background, as a voice memo
         # is (docs/phone-speak-plan.md).
         NSMicrophoneUsageDescription: Kvad records what you say so that the Kvad server on your Mac can write it out. The recording goes to your Mac and nowhere else.
+        # Share's Save Image, from an image's page in Create.
+        NSPhotoLibraryAddUsageDescription: Kvad saves the images you choose to your photo library. It never reads the library.
         UIBackgroundModes:
           - audio
         # The scanner: the camera, only while it is open, asked for at the

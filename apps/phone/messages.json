@@ -21,7 +21,12 @@
     "speak_cancel": {},
     "takes": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Application Support/Takes" },
     "take_delete": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Application Support/Takes", "id": "1760870000000" },
-    "retranscribe": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Application Support/Takes", "id": "1760870000000", "model": "NbAiLab/nb-whisper-large", "language": "no" }
+    "retranscribe": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Application Support/Takes", "id": "1760870000000", "model": "NbAiLab/nb-whisper-large", "language": "no" },
+    "images": {},
+    "image_fetch": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Images/kvad___bdbc76ccbacc", "id": 42 },
+    "image_create": { "model": "stabilityai/sdxl-turbo", "prompt": "a lighthouse on a cliff at dusk, oil painting", "size": "832x1216", "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Images/kvad___bdbc76ccbacc" },
+    "image_stop": {},
+    "image_delete": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Images/kvad___bdbc76ccbacc", "id": 42 }
   },
   "events": {
     "ready": { "server": "kvad://bdbc76ccbacc…", "core": "0.1.0" },
@@ -84,6 +89,16 @@
     "retranscribe_piece": { "id": "1760870000000", "text": " Det er ikke alltid så lett å si hvor vi er fra." },
     "retranscribe_done": { "take": { "id": "1760870000000", "started": 1760870000, "seconds": 12.5, "model": "NbAiLab/nb-whisper-small", "language": "no", "text": "Det er ikke alltid så lett å si hvor vi er fra.", "how": "live", "server": "kvad://bdbc76ccbacc…" } },
     "retranscribe_failed": { "id": "1760870000000", "error": "Not connected to a server." },
+    "images": { "images": [{ "id": 42, "model": "stabilityai/sdxl-turbo", "prompt": "a lighthouse on a cliff at dusk, oil painting", "width": 832, "height": 1216, "steps": 4, "seed": 1234, "secs": 3.2, "created_at": "2026-11-29 10:00:00" }] },
+    "images_failed": { "error": "Not connected to a server." },
+    "image_fetched": { "id": 42 },
+    "image_fetch_failed": { "id": 42, "error": "there is no image 42" },
+    "image_step": { "step": 2, "total": 4 },
+    "image_preview": { "png": "iVBORw0KGgo…" },
+    "image_done": { "id": 42 },
+    "image_stopped": {},
+    "image_failed": { "error": "An image is still being made. Stop it first." },
+    "image_deleted": { "id": 42 },
     "error": { "error": "No command is called dance." }
   }
 }

@@ -117,6 +117,20 @@ struct ChatTurn: Decodable {
     let content: String
 }
 
+/// An image the server made and keeps, as its gallery lists it.
+struct GalleryImage: Decodable, Identifiable, Hashable {
+    let id: Int
+    let model: String
+    let prompt: String
+    let width: Int
+    let height: Int
+    let steps: Int
+    let seed: UInt64
+    let secs: Double
+
+    var modelName: String { ModelInfo(id: model, kind: "", resident: false).name }
+}
+
 /// One event from the core, by the name that is its only key.
 enum Event: Decodable {
     case ready(server: String, core: String)
@@ -158,6 +172,16 @@ enum Event: Decodable {
     case retranscribePiece(id: String, text: String)
     case retranscribeDone(Take)
     case retranscribeFailed(id: String, error: String)
+    case images([GalleryImage])
+    case imagesFailed(String)
+    case imageFetched(Int)
+    case imageFetchFailed(id: Int, error: String)
+    case imageStep(step: Int, total: Int)
+    case imagePreview(String)
+    case imageDone(Int)
+    case imageStopped
+    case imageFailed(String)
+    case imageDeleted(Int)
     case error(String)
     /// A name this app does not know: a newer core.
     case unknown(String)
@@ -187,6 +211,11 @@ enum Event: Decodable {
     private struct OfChat: Decodable { let chat: ChatInfo }
     private struct Chats: Decodable { let chats: [ChatInfo] }
     private struct Opened: Decodable { let id: String; let model: String; let turns: [ChatTurn] }
+    private struct Images: Decodable { let images: [GalleryImage] }
+    private struct ImageID: Decodable { let id: Int }
+    private struct ImageFailure: Decodable { let id: Int; let error: String }
+    private struct Step: Decodable { let step: Int; let total: Int }
+    private struct Preview: Decodable { let png: String }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Name.self)
@@ -234,6 +263,16 @@ enum Event: Decodable {
         case "retranscribe_piece": let p = try body(Piece.self); self = .retranscribePiece(id: p.id, text: p.text)
         case "retranscribe_done": self = .retranscribeDone(try body(OfTake.self).take)
         case "retranscribe_failed": let f = try body(TakeFailure.self); self = .retranscribeFailed(id: f.id, error: f.error)
+        case "images": self = .images(try body(Images.self).images)
+        case "images_failed": self = .imagesFailed(try body(Failure.self).error)
+        case "image_fetched": self = .imageFetched(try body(ImageID.self).id)
+        case "image_fetch_failed": let f = try body(ImageFailure.self); self = .imageFetchFailed(id: f.id, error: f.error)
+        case "image_step": let s = try body(Step.self); self = .imageStep(step: s.step, total: s.total)
+        case "image_preview": self = .imagePreview(try body(Preview.self).png)
+        case "image_done": self = .imageDone(try body(ImageID.self).id)
+        case "image_stopped": self = .imageStopped
+        case "image_failed": self = .imageFailed(try body(Failure.self).error)
+        case "image_deleted": self = .imageDeleted(try body(ImageID.self).id)
         case "error": self = .error(try body(Failure.self).error)
         default: self = .unknown(key.stringValue)
         }

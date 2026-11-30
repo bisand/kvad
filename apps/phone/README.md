@@ -67,7 +67,8 @@ SIMCTL_CHILD_KVAD_PHONE_CONNECT=127.0.0.1:5823 SIMCTL_CHILD_KVAD_PHONE_TAB=3 xcr
 
 `CONNECT` connects at launch (an address, a paired `kvad://<node id>`, or a
 pairing link, which pairs first), `TAB` opens a tab (0 Chat to 4 More),
-`MODEL` picks the chat model, and `SAY` sends a message (`Script` in
+`MODEL` picks the chat model, `SAY` sends a message, and `IMAGE` makes an
+image of a prompt (`Script` in
 `ios/Kvad/Model.swift`). None of it is in a release build.
 
 ## On an iPhone

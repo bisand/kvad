@@ -43,7 +43,7 @@ struct RootView: View {
                 SpeakView()
                     .tabItem { Label("Speak", systemImage: "waveform") }
                     .tag(Tab.speak)
-                ComingSoon(title: "Create", symbol: "sparkles", text: "Images and video, made on your Mac and kept on it.")
+                CreateView()
                     .tabItem { Label("Create", systemImage: "sparkles") }
                     .tag(Tab.create)
                 ModelsView()
@@ -53,30 +53,6 @@ struct RootView: View {
                     .tabItem { Label("More", systemImage: "ellipsis") }
                     .tag(Tab.more)
             }
-        }
-    }
-}
-
-struct ComingSoon: View {
-    let title: String
-    let symbol: String
-    let text: String
-
-    var body: some View {
-        NavigationStack {
-            ContentUnavailableView {
-                Label(title, systemImage: symbol)
-            } description: {
-                Text(text)
-            } actions: {
-                Text("Coming soon")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(.fill.tertiary, in: Capsule())
-            }
-            .navigationTitle(title)
         }
     }
 }

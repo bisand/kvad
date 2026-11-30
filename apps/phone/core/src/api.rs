@@ -292,6 +292,55 @@ impl Server {
 impl Server {
     /// The videos this key's account has made, the newest first, made or
     /// still being made, each as OpenAI's video object.
+    /// The takes this key's account has kept on the server, newest first,
+    /// each with a preview of its text rather than the text.
+    pub fn takes(&self) -> Res<Vec<Value>> {
+        self.get("/api/takes")?.as_array().cloned().ok_or_else(|| "The server's take list was not a list.".into())
+    }
+
+    /// Take `id`, whole.
+    pub fn take(&self, id: &str) -> Res<Value> {
+        self.get(&format!("/api/takes/{id}"))
+    }
+
+    /// Take `id` kept, or changed, to `meta`'s fields.
+    pub fn put_take(&self, id: &str, meta: &Value) -> Res<Value> {
+        let req = self
+            .request("PUT", &format!("/api/takes/{id}"), "application/json")
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(meta).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        read(self.send(req)?)
+    }
+
+    /// Take `id`'s recording, a WAV, sent from `wav` as it is read.
+    pub fn put_take_audio(&self, id: &str, wav: &std::path::Path) -> Res<Value> {
+        let file = std::fs::File::open(wav).map_err(|e| format!("The recording could not be read: {e}"))?;
+        let length = file.metadata().map_err(|e| e.to_string())?.len();
+        let req = self
+            .request("PUT", &format!("/api/takes/{id}/audio"), "application/json")
+            .header("content-type", "audio/wav")
+            .header("content-length", length.to_string())
+            .body(ureq::SendBody::from_owned_reader(file))
+            .map_err(|e| e.to_string())?;
+        read(self.send(req)?)
+    }
+
+    /// Take `id`'s recording, written to `file` whole or not at all.
+    pub fn take_audio_to(&self, id: &str, file: &std::path::Path) -> Res<()> {
+        self.fetch_to(&format!("/api/takes/{id}/audio"), "audio/*", file)
+    }
+
+    /// Take `id` gone from the server. One that was not there is gone too.
+    pub fn delete_take(&self, id: &str) -> Res<()> {
+        let req = self.request("DELETE", &format!("/api/takes/{id}"), "application/json").body(Vec::new()).map_err(|e| e.to_string())?;
+        let response = self.send(req)?;
+        match response.status().as_u16() {
+            404 => Ok(()),
+            _ => read(response).map(|_| ()),
+        }
+    }
+
     pub fn videos(&self) -> Res<Vec<Value>> {
         self.get("/v1/videos?limit=100")?["data"].as_array().cloned().ok_or_else(|| "The server's video list was not a list.".into())
     }
@@ -429,7 +478,11 @@ impl Server {
         if speakers {
             field("diarize", "true");
         }
-        head += &format!("--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"take.wav\"\r\ncontent-type: audio/wav\r\n\r\n");
+        // The name says what the recording is: a WAV of the phone's own, or
+        // what a take sent to the web page was.
+        let name = wav.file_name().and_then(|n| n.to_str()).unwrap_or("take.wav");
+        let kind = if name.ends_with(".wav") { "audio/wav" } else { "application/octet-stream" };
+        head += &format!("--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{name}\"\r\ncontent-type: {kind}\r\n\r\n");
         let tail = format!("\r\n--{boundary}--\r\n");
         let file = std::fs::File::open(wav).map_err(|e| format!("The recording could not be read: {e}"))?;
         let length = head.len() as u64 + file.metadata().map_err(|e| e.to_string())?.len() + tail.len() as u64;

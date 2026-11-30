@@ -7,9 +7,9 @@
 // `transcript.text.done` at the end. So the segments arrive as they are
 // heard, and a long recording shows that it is moving.
 //
-// Nothing is kept on the server, so nothing is kept here either: the
-// transcript lives in this store until the next one, which is long enough to
-// read, copy and download it, and survives a visit to another page.
+// The endpoint keeps nothing, so the page keeps it: a transcript that is
+// done goes to `/api/takes` with its recording (`takes.svelte.js`), where
+// the Transcripts tab and the phone find it again.
 //
 // The downloads are written here rather than asked for again, since asking
 // again is listening again. The text is the server's own, with its
@@ -23,6 +23,7 @@ import { sse } from "./api.js";
 import { models } from "./models.svelte.js";
 import { toasts } from "./toasts.svelte.js";
 import { kept, keep } from "./kept.js";
+import { takes } from "./takes.svelte.js";
 
 /** The server's limit on a recording (`speech::MAX_FILE`). Checked here too,
  *  so 300 MB is not uploaded only to be refused. */
@@ -113,6 +114,9 @@ class Transcribe {
   }
   /** The recording, a `File`. */
   file = $state(null);
+  /** The kept take the recording is, when it already is one (live, or
+   *  opened from the list): its transcript replaces that take's text. */
+  key = null;
   /** "" for the checkpoint's own, "auto" to have it guessed, or a code. */
   language = $state("");
   task = $state("transcribe");
@@ -169,6 +173,7 @@ class Transcribe {
       return;
     }
     this.file = file;
+    this.key = null;
   }
 
   async start() {
@@ -237,6 +242,7 @@ class Transcribe {
         () => (this.phase = "listening"),
       );
       if (!this.done) this.error = "The server stopped before it had heard the whole recording.";
+      else await this.#keep(target);
     } catch (e) {
       if (e.name === "AbortError") this.stopped = true;
       else this.error = e.message;
@@ -246,6 +252,24 @@ class Transcribe {
       this.finishedAt = Date.now();
       this.#controller = null;
     }
+  }
+
+  /** The transcript, kept: to the take it was made from, or a new one
+   *  with the recording. */
+  async #keep(model) {
+    const known = this.key;
+    const key = known ?? String(this.startedAt);
+    this.key = key;
+    const meta = {
+      started: Math.floor(Number(key) / 1000),
+      seconds: this.done.duration,
+      model,
+      language: this.done.language ?? "",
+      text: this.done.text,
+      how: "file",
+      segments: this.asked.timestamps ? this.segments.map(({ start, end, text, speaker }) => ({ start, end, text, speaker })) : [],
+    };
+    await takes.save(key, meta, known ? null : this.file);
   }
 
   /** Hang up. The server finishes the window it is on and stops there. */

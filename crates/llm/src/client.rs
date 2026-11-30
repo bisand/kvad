@@ -1080,6 +1080,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
 
 /// Routes that deliberately have no command, and why not.
 pub const NOT_COMMANDS: &[(&str, &str, &str)] = &[
+    ("get", "/api/takes", "kept by the web UI's Transcribe page and synced by the phone's Speak (apps/phone/core/src/speak.rs); `kvad transcribe` prints its transcript and keeps nothing"),
+    ("get", "/api/takes/{id}", "kept by the web UI's Transcribe page and synced by the phone's Speak (apps/phone/core/src/speak.rs); `kvad transcribe` prints its transcript and keeps nothing"),
+    ("put", "/api/takes/{id}", "kept by the web UI's Transcribe page and synced by the phone's Speak (apps/phone/core/src/speak.rs); `kvad transcribe` prints its transcript and keeps nothing"),
+    ("delete", "/api/takes/{id}", "kept by the web UI's Transcribe page and synced by the phone's Speak (apps/phone/core/src/speak.rs); `kvad transcribe` prints its transcript and keeps nothing"),
+    ("get", "/api/takes/{id}/audio", "kept by the web UI's Transcribe page and synced by the phone's Speak (apps/phone/core/src/speak.rs); `kvad transcribe` prints its transcript and keeps nothing"),
+    ("put", "/api/takes/{id}/audio", "kept by the web UI's Transcribe page and synced by the phone's Speak (apps/phone/core/src/speak.rs); `kvad transcribe` prints its transcript and keeps nothing"),
     (
         "get",
         "/v1/realtime",

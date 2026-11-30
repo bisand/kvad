@@ -1262,8 +1262,6 @@ async fn content(
     if v.status != "completed" {
         return Err(Fail::missing(format!("{} is {}, not ready", v.name(), v.status.replace('_', " "))));
     }
-    let path = dir().join(format!("{}.{ext}", v.id));
-    let len = std::fs::metadata(&path).map_err(|e| Fail::internal(format!("{}: {e}", path.display())))?.len();
     // The link names one video forever (see `Stored::link`) only with its
     // `v`; without it, a browser has to ask each time.
     let made: String = v.created_at.chars().filter(char::is_ascii_digit).collect();
@@ -1271,6 +1269,12 @@ async fn content(
         true => "private, max-age=31536000, immutable",
         false => "private, no-cache",
     };
+    ranged(dir().join(format!("{}.{ext}", v.id)), kind, cache, &headers)
+}
+
+/// A file, answering Range: a player seeks in it without fetching all of it.
+pub(crate) fn ranged(path: PathBuf, kind: &str, cache: &str, headers: &HeaderMap) -> Result<Response, Fail> {
+    let len = std::fs::metadata(&path).map_err(|e| Fail::internal(format!("{}: {e}", path.display())))?.len();
     let asked = headers.get(header::RANGE).and_then(|r| r.to_str().ok());
     let (status, from, to) = match range(asked, len) {
         Ok(None) => (StatusCode::OK, 0, len.saturating_sub(1)),

@@ -450,10 +450,10 @@ fn a_take_gives_its_words_each_once() {
     assert_eq!(fake.connections.load(Ordering::Relaxed), 1);
 
     // Listed, and then deleted.
-    s.takes(dir.to_str().unwrap());
+    s.takes(None, dir.to_str().unwrap());
     let e = rx.recv_timeout(Duration::from_secs(1)).unwrap();
     assert_eq!(e["takes"]["takes"], json!([take]));
-    s.delete(dir.to_str().unwrap(), take["id"].as_str().unwrap());
+    s.delete(None, dir.to_str().unwrap(), take["id"].as_str().unwrap());
     assert_eq!(name(&rx.recv_timeout(Duration::from_secs(1)).unwrap()), "take_deleted");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
@@ -635,7 +635,7 @@ fn a_take_cut_short_by_the_app_is_listed_untranscribed() {
     wav.extend((0..RATE).flat_map(|i| ramp(i).to_le_bytes()));
     std::fs::write(dir.join("1760870000000.wav"), &wav).unwrap();
     let (s, rx) = speak();
-    s.takes(dir.to_str().unwrap());
+    s.takes(None, dir.to_str().unwrap());
     let e = rx.recv_timeout(Duration::from_secs(1)).unwrap();
     let take = &e["takes"]["takes"][0];
     assert_eq!(take["id"], "1760870000000");

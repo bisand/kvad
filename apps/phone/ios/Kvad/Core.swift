@@ -96,6 +96,9 @@ struct Take: Decodable, Identifiable, Hashable {
     /// `live`, `file`, or empty when nothing has transcribed it yet.
     var how: String
     let server: String
+    /// Its recording's file, for one fetched from the server that is not a
+    /// WAV of the phone's own; nil for `<id>.wav`.
+    var file: String?
 
     var date: Date { Date(timeIntervalSince1970: TimeInterval(started)) }
     var transcribed: Bool { !how.isEmpty }

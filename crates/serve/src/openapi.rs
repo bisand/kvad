@@ -521,6 +521,54 @@ pub const ENDPOINTS: &[Endpoint] = &[
         query: &[], body: None, produces: JSON, events: &[],
     },
 
+    // -- Takes --------------------------------------------------------------
+    Endpoint {
+        method: "get", path: "/api/takes", tag: "Speech", access: Access::SignedIn,
+        summary: "Your takes",
+        description: "What was said into a microphone or sent as a recording, and what \
+                      was written of it, newest first: each with a `preview` of its text, \
+                      `audio` (the recording's extension, or null until it is sent) and \
+                      `updated`, the client's clock in ms at its last change. Yours only.",
+        query: &[], body: None, produces: JSON, events: &[],
+    },
+    Endpoint {
+        method: "get", path: "/api/takes/{id}", tag: "Speech", access: Access::SignedIn,
+        summary: "A take, whole",
+        description: "With its `text`, the `pauses` heard and, for a take transcribed with \
+                      timestamps, its `segments`. `id` is the millisecond it began.",
+        query: &[], body: None, produces: JSON, events: &[],
+    },
+    Endpoint {
+        method: "put", path: "/api/takes/{id}", tag: "Speech", access: Access::SignedIn,
+        summary: "Keep a take, or change it",
+        description: "Makes take `id` (it needs `started`, in seconds) or changes the \
+                      fields sent, leaving the rest as they were.",
+        query: &[],
+        body: json_body("`{started, seconds, model, language, text, how, server, pauses, segments, updated}`, any of them."),
+        produces: JSON, events: &[],
+    },
+    Endpoint {
+        method: "delete", path: "/api/takes/{id}", tag: "Speech", access: Access::SignedIn,
+        summary: "Delete a take",
+        description: "Its row and its recording together. Another account's take is a 404.",
+        query: &[], body: None, produces: JSON, events: &[],
+    },
+    Endpoint {
+        method: "get", path: "/api/takes/{id}/audio", tag: "Speech", access: Access::SignedIn,
+        summary: "A take's recording",
+        description: "As it was sent, answering Range.",
+        query: &[], body: None, produces: "audio/*", events: &[],
+    },
+    Endpoint {
+        method: "put", path: "/api/takes/{id}/audio", tag: "Speech", access: Access::SignedIn,
+        summary: "Send a take's recording",
+        description: "The bytes as they are, typed by `Content-Type`, up to 2 GiB; it \
+                      replaces any the take had. The take must exist.",
+        query: &[],
+        body: Some(Body { content_type: "audio/*", description: "The recording." }),
+        produces: JSON, events: &[],
+    },
+
     // -- Videos -------------------------------------------------------------
     Endpoint {
         method: "post", path: "/v1/videos", tag: "Videos", access: Access::SignedIn,
@@ -1500,6 +1548,7 @@ mod tests {
         ("videos.rs", include_str!("videos.rs")),
         ("speech.rs", include_str!("speech.rs")),
         ("realtime.rs", include_str!("realtime.rs")),
+        ("takes.rs", include_str!("takes.rs")),
         ("settings.rs", include_str!("settings.rs")),
         ("storage.rs", include_str!("storage.rs")),
         ("cluster.rs", include_str!("cluster.rs")),

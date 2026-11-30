@@ -219,7 +219,12 @@ impl Server {
 
     /// Image `id`'s PNG, written to `file` whole or not at all.
     pub fn image_to(&self, id: i64, file: &std::path::Path) -> Res<()> {
-        let req = self.request("GET", &format!("/api/images/{id}"), "image/png").body(Vec::new()).map_err(|e| e.to_string())?;
+        self.fetch_to(&format!("/api/images/{id}"), "image/png", file)
+    }
+
+    /// What `path` answers, written to `file` whole or not at all.
+    fn fetch_to(&self, path: &str, accept: &str, file: &std::path::Path) -> Res<()> {
+        let req = self.request("GET", path, accept).body(Vec::new()).map_err(|e| e.to_string())?;
         let response = self.send(req)?;
         if response.status().as_u16() >= 400 {
             return read(response).map(|_| ());
@@ -228,7 +233,7 @@ impl Server {
         let written = std::fs::File::create(&part).and_then(|mut out| std::io::copy(&mut response.into_body().into_reader(), &mut out));
         written.and_then(|_| std::fs::rename(&part, file)).map_err(|e| {
             let _ = std::fs::remove_file(&part);
-            format!("The image could not be fetched: {e}")
+            format!("It could not be fetched: {e}")
         })
     }
 
@@ -278,6 +283,88 @@ impl Server {
                 _ => {}
             }
         }
+    }
+}
+
+/// Videos: a job on the server, not an answer (crates/serve/src/videos.rs).
+/// Asking returns at once; the server makes it whether or not anyone
+/// watches, and tells whoever follows its events how far along it is.
+impl Server {
+    /// The videos this key's account has made, the newest first, made or
+    /// still being made, each as OpenAI's video object.
+    pub fn videos(&self) -> Res<Vec<Value>> {
+        self.get("/v1/videos?limit=100")?["data"].as_array().cloned().ok_or_else(|| "The server's video list was not a list.".into())
+    }
+
+    /// Asks for a video of `prompt` from `model` at `size` (`WIDTHxHEIGHT`,
+    /// or empty for the model's own), its length the model's choice. The
+    /// video as the server queued it.
+    pub fn film(&self, model: &str, prompt: &str, size: &str) -> Res<Value> {
+        let mut body = json!({ "model": model, "prompt": prompt });
+        if !size.is_empty() {
+            body["size"] = json!(size);
+        }
+        let req = self
+            .request("POST", "/v1/videos", "application/json")
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        read(self.send(req)?)
+    }
+
+    /// Video `id` as it changes, each change to `change`, until it is made,
+    /// fails or is deleted (`None`), or until `stop` is set.
+    pub fn follow(&self, id: i64, stop: &AtomicBool, mut change: impl FnMut(Option<&Value>)) -> Res<()> {
+        let req = self.request("GET", &format!("/v1/videos/video_{id}/events"), "text/event-stream").body(Vec::new()).map_err(|e| e.to_string())?;
+        let response = self.send(req)?;
+        if response.status().as_u16() >= 400 {
+            return read(response).map(|_| ());
+        }
+        let mut lines = BufReader::new(response.into_body().into_reader());
+        let mut line = String::new();
+        while !stop.load(Ordering::Relaxed) {
+            line.clear();
+            if lines.read_line(&mut line).map_err(|e| format!("Following the video broke off: {e}"))? == 0 {
+                return Ok(());
+            }
+            let Some(data) = line.trim_end().strip_prefix("data:") else { continue };
+            let v: Value = serde_json::from_str(data.trim_start()).map_err(|_| "The server sent a change that was not JSON.".to_string())?;
+            if v["deleted"].as_bool() == Some(true) {
+                change(None);
+                return Ok(());
+            }
+            change(Some(&v));
+            if matches!(v["status"].as_str(), Some("completed" | "failed")) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Video `id`'s MP4, or with `poster` its poster frame, written to
+    /// `file` whole or not at all.
+    pub fn video_to(&self, id: i64, poster: bool, file: &std::path::Path) -> Res<()> {
+        let (variant, accept) = if poster { ("?variant=thumbnail", "image/png") } else { ("", "video/mp4") };
+        self.fetch_to(&format!("/v1/videos/video_{id}/content{variant}"), accept, file)
+    }
+
+    /// The latest step's rough look of a video still being made, as a PNG:
+    /// `link` is the `preview_url` the video gave.
+    pub fn video_preview(&self, link: &str) -> Res<Vec<u8>> {
+        let req = self.request("GET", link, "image/png").body(Vec::new()).map_err(|e| e.to_string())?;
+        let response = self.send(req)?;
+        if response.status().as_u16() >= 400 {
+            return read(response).and(Err("There is no preview yet.".into()));
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut response.into_body().into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    /// Deletes video `id`, which stops it if it is still being made.
+    pub fn delete_video(&self, id: i64) -> Res<()> {
+        let req = self.request("DELETE", &format!("/v1/videos/video_{id}"), "application/json").body(Vec::new()).map_err(|e| e.to_string())?;
+        read(self.send(req)?).map(|_| ())
     }
 }
 

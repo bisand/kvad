@@ -1,5 +1,6 @@
-//! Making an image against a scripted server: the steps and the preview as
-//! they come, then the PNG fetched into the folder by the id the stream gave.
+//! Making an image or a video against a scripted server: an image's steps
+//! and preview as they come, a video's changes to its end, then each file
+//! fetched by its id.
 
 use kvad_phone_core::api::Server;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -79,5 +80,55 @@ fn a_refusal_is_the_servers_sentence() {
     let server = Server::new(&addr, None).unwrap();
     let id = server.paint("a/model", "x", "9999x9999", &AtomicBool::new(false), |_, _| {}, |_| {});
     assert_eq!(id, Err("size is too large".into()));
+    served.join().unwrap();
+}
+
+#[test]
+fn a_video_is_followed_to_its_end_and_fetched() {
+    let video = |status: &str, progress: u32, preview: &str| {
+        format!(r#"{{"id":"video_7","status":"{status}","progress":{progress},"kvad":{{"id":7,"preview_url":{preview}}}}}"#)
+    };
+    let events = format!(
+        "event: video.updated\ndata: {}\n\nevent: video.updated\ndata: {}\n\nevent: video.completed\ndata: {}\n\n",
+        video("queued", 0, "null"),
+        video("in_progress", 40, r#""/v1/videos/video_7/content?variant=preview&at=400""#),
+        video("completed", 100, "null"),
+    );
+    let mp4 = b"\0\0\0\x18ftypmp42 not really".to_vec();
+    let (addr, served) = fake(vec![
+        ("200 OK", "application/json", video("queued", 0, "null").into_bytes()),
+        ("200 OK", "text/event-stream", events.into_bytes()),
+        ("200 OK", "video/mp4", mp4.clone()),
+    ]);
+    let server = Server::new(&addr, None).unwrap();
+
+    let queued = server.film("a/model", "waves on rocks", "768x512").unwrap();
+    assert_eq!(queued["kvad"]["id"], 7);
+    let mut seen = Vec::new();
+    server.follow(7, &AtomicBool::new(false), |v| seen.push(v.map(|v| (v["status"].as_str().unwrap().to_string(), v["kvad"]["preview_url"].is_string())))).unwrap();
+    assert_eq!(seen, [Some(("queued".into(), false)), Some(("in_progress".into(), true)), Some(("completed".into(), false))]);
+
+    let dir = std::env::temp_dir().join(format!("kvad-phone-videos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("7.mp4");
+    server.video_to(7, false, &file).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), mp4);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let asked = served.join().unwrap();
+    assert!(asked[0].starts_with("POST /v1/videos "), "{}", asked[0]);
+    let body: serde_json::Value = serde_json::from_str(asked[0].split_once("HTTP/1.1 ").unwrap().1).unwrap();
+    assert_eq!((body["prompt"].as_str(), body["size"].as_str()), (Some("waves on rocks"), Some("768x512")));
+    assert!(asked[1].starts_with("GET /v1/videos/video_7/events "), "{}", asked[1]);
+    assert!(asked[2].starts_with("GET /v1/videos/video_7/content "), "{}", asked[2]);
+}
+
+#[test]
+fn a_deleted_video_ends_the_following() {
+    let (addr, served) = fake(vec![("200 OK", "text/event-stream", b"event: video.deleted\ndata: {\"id\":\"video_7\",\"deleted\":true}\n\n".to_vec())]);
+    let server = Server::new(&addr, None).unwrap();
+    let mut seen = Vec::new();
+    server.follow(7, &AtomicBool::new(false), |v| seen.push(v.is_some())).unwrap();
+    assert_eq!(seen, [false]);
     served.join().unwrap();
 }

@@ -41,15 +41,21 @@ enum Room: String, CaseIterable {
     }
 }
 
+/// What Create makes.
+enum CreateKind: String, CaseIterable { case image, video }
+
 /// The shapes Create offers. Square is the model's own size; the others are
 /// SDXL's training buckets, about as many pixels, which is what the image
 /// models here draw best at (web/src/lib/images.svelte.js has the same).
+/// A video takes the shape's LTX-2.5 size instead, both sides a multiple of
+/// 64 (web/src/lib/videos.svelte.js offers the same).
 enum ImageShape: String, CaseIterable {
     case square, portrait, landscape
 
     var name: String { rawValue.capitalized }
     var symbol: String { ["square", "rectangle.portrait", "rectangle"][index] }
     var size: String { ["", "832x1216", "1216x832"][index] }
+    var videoSize: String { ["640x640", "512x768", "768x512"][index] }
     var ratio: CGFloat { [1, 832.0 / 1216, 1216.0 / 832][index] }
     private var index: Int { Self.allCases.firstIndex(of: self)! }
 }
@@ -194,6 +200,35 @@ final class AppModel {
 
     var imageModels: [ModelInfo] { models.filter { $0.kind == "image" } }
     var imageModelName: String { imageModel.isEmpty ? "Choose a model" : ModelInfo(id: imageModel, kind: "", resident: false).name }
+
+    /// Images or videos: which gallery, model and prompt Create shows.
+    var createKind = CreateKind(rawValue: UserDefaults.standard.string(forKey: "createKind") ?? "") ?? .image {
+        didSet { UserDefaults.standard.set(createKind.rawValue, forKey: "createKind") }
+    }
+    /// The videos the server keeps for this account, made or being made, the
+    /// newest first. A video is the server's job: it goes on with the phone
+    /// locked or the app closed, and is here when the app is back.
+    var videos: [GalleryVideo] = []
+    var videoPrompt = ""
+    var videoModel = UserDefaults.standard.string(forKey: "videoModel") ?? "" {
+        didSet { UserDefaults.standard.set(videoModel, forKey: "videoModel") }
+    }
+    /// A video asked for, until the server has queued it.
+    var asking = false
+    /// The latest step's rough look of each video being made.
+    var videoPreviews: [Int: UIImage] = [:]
+    /// The videos whose poster frame, or whose MP4, is on this phone.
+    var postersHere: Set<Int> = []
+    var clipsHere: Set<Int> = []
+    @ObservationIgnored private var postersComing: Set<Int> = []
+    @ObservationIgnored private var clipsComing: Set<Int> = []
+    /// The videos being made that the core is following.
+    @ObservationIgnored private var following: Set<Int> = []
+    /// Caches/Videos/<server>, as images have theirs.
+    private(set) var videosFolder = URL.cachesDirectory
+
+    var videoModels: [ModelInfo] { models.filter { $0.kind == "video" } }
+    var videoModelName: String { videoModel.isEmpty ? "Choose a model" : ModelInfo(id: videoModel, kind: "", resident: false).name }
 
     var chatModels: [ModelInfo] { models.filter { $0.kind == "chat" } }
     var speechModels: [ModelInfo] { models.filter { $0.kind == "speech" } }
@@ -475,6 +510,53 @@ final class AppModel {
         release("image")
     }
 
+    func loadVideos() {
+        Core.send("videos")
+    }
+
+    /// Back in the foreground: the streams following videos may have died
+    /// with the app in the background, so they are started again. A second
+    /// stream for one video only says the same thing twice.
+    func resumeVideos() {
+        guard server != nil, videos.contains(where: \.live) else { return }
+        following = []
+        loadVideos()
+    }
+
+    func posterFile(_ id: Int) -> URL { videosFolder.appendingPathComponent("\(id).png") }
+    func clipFile(_ id: Int) -> URL { videosFolder.appendingPathComponent("\(id).mp4") }
+
+    /// Video `id`'s poster frame, or its MP4, onto this phone, unless it is
+    /// here or on its way.
+    func fetchVideo(_ id: Int, poster: Bool) {
+        let file = poster ? posterFile(id) : clipFile(id)
+        if FileManager.default.fileExists(atPath: file.path) {
+            if poster { postersHere.insert(id) } else { clipsHere.insert(id) }
+        } else if poster ? postersComing.insert(id).inserted : clipsComing.insert(id).inserted {
+            Core.send("video_fetch", ["folder": videosFolder.path, "id": id, "poster": poster])
+        }
+    }
+
+    func createVideo() {
+        let prompt = videoPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !asking, !videoModel.isEmpty else { return }
+        asking = true
+        createError = ""
+        Core.send("video_create", ["model": videoModel, "prompt": prompt, "size": imageShape.videoSize])
+    }
+
+    /// Deletes video `v`, which stops it on the Mac if it is still being made.
+    func deleteVideo(_ v: GalleryVideo) {
+        Core.send("video_delete", ["folder": videosFolder.path, "id": v.id])
+    }
+
+    /// Follows each video still being made that is not followed yet.
+    private func followLive() {
+        for v in videos where v.live && following.insert(v.id).inserted {
+            Core.send("video_follow", ["folder": videosFolder.path, "id": v.id])
+        }
+    }
+
     func audioURL(_ take: Take) -> URL {
         Self.takesFolder.appendingPathComponent("\(take.id).wav")
     }
@@ -501,12 +583,29 @@ final class AppModel {
                 let image = c.models.filter { $0.kind == "image" }
                 imageModel = (image.first { $0.resident } ?? image.first)?.id ?? ""
             }
-            imagesFolder = URL.cachesDirectory.appendingPathComponent("Images/" + String(c.name.map { $0.isLetter || $0.isNumber ? $0 : "_" }), isDirectory: true)
-            try? FileManager.default.createDirectory(at: imagesFolder, withIntermediateDirectories: true)
+            if videoModel.isEmpty || !c.models.contains(where: { $0.id == videoModel }) {
+                let video = c.models.filter { $0.kind == "video" }
+                videoModel = (video.first { $0.resident } ?? video.first)?.id ?? ""
+            }
+            let place = String(c.name.map { $0.isLetter || $0.isNumber ? $0 : "_" })
+            imagesFolder = URL.cachesDirectory.appendingPathComponent("Images/" + place, isDirectory: true)
+            videosFolder = URL.cachesDirectory.appendingPathComponent("Videos/" + place, isDirectory: true)
+            for folder in [imagesFolder, videosFolder] {
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
             images = []
             imagesHere = []
             imagesComing = []
             loadImages()
+            videos = []
+            videoPreviews = [:]
+            postersHere = []
+            clipsHere = []
+            postersComing = []
+            clipsComing = []
+            following = []
+            asking = false
+            loadVideos()
             loadTakes()
             loadChats()
             #if DEBUG
@@ -569,6 +668,10 @@ final class AppModel {
             keyText = ""
             model = ""
             images = []
+            videos = []
+            videoPreviews = [:]
+            following = []
+            asking = false
             createError = ""
             if painting { paintEnded() }
             tab = .chat
@@ -726,6 +829,51 @@ final class AppModel {
             // Left in imagesHere: the detail still on screen would fetch it
             // again. Ids are never reused (009-image-ids.sql).
             images.removeAll { $0.id == id }
+        case let .videos(list):
+            videos = list
+            followLive()
+        case let .videosFailed(e):
+            createError = e
+        case let .videoCreated(v):
+            asking = false
+            if !videos.contains(where: { $0.id == v.id }) { videos.insert(v, at: 0) }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            followLive()
+        case let .videoFailed(e):
+            asking = false
+            createError = e
+        case let .videoUpdated(v):
+            if let i = videos.firstIndex(where: { $0.id == v.id }) { videos[i] = v } else { videos.insert(v, at: 0) }
+            if !v.live {
+                following.remove(v.id)
+                videoPreviews[v.id] = nil
+                if v.done { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+            }
+        case let .videoPreview(id):
+            let file = videosFolder.appendingPathComponent("\(id).preview.png")
+            if let image = UIImage(contentsOfFile: file.path) { videoPreviews[id] = image }
+        case let .videoLost(id, _):
+            // Followed again when the app is next back in the foreground, or
+            // the gallery is pulled.
+            following.remove(id)
+        case let .videoFetched(id, poster):
+            if poster {
+                postersComing.remove(id)
+                postersHere.insert(id)
+            } else {
+                clipsComing.remove(id)
+                clipsHere.insert(id)
+            }
+        case let .videoFetchFailed(id, poster, e):
+            if poster { postersComing.remove(id) } else {
+                clipsComing.remove(id)
+                createError = e
+            }
+        case let .videoDeleted(id):
+            // Left in postersHere and clipsHere, as images are.
+            videos.removeAll { $0.id == id }
+            following.remove(id)
+            videoPreviews[id] = nil
         case let .error(e):
             chatError = e
         case .unknown:
@@ -755,10 +903,11 @@ final class AppModel {
 /// `simctl launch` passes `SIMCTL_CHILD_KVAD_PHONE_*` through as these.
 /// `KVAD_PHONE_CONNECT` is a server to connect to at launch, `KVAD_PHONE_TAB`
 /// the tab to open (0 to 4), `KVAD_PHONE_MODEL` the chat model, and
-/// `KVAD_PHONE_SAY` a message to send once connected, and `KVAD_PHONE_IMAGE`
-/// a prompt to make an image of. `KVAD_PHONE_SPEAK` is
-/// a WAV (16 kHz mono 16-bit) to record a take from once connected, played
-/// in at real time in place of the microphone's, then stopped.
+/// `KVAD_PHONE_SAY` a message to send once connected, `KVAD_PHONE_IMAGE`
+/// a prompt to make an image of, and `KVAD_PHONE_VIDEO` one to make a video
+/// of. `KVAD_PHONE_SPEAK` is a WAV (16 kHz mono 16-bit) to record a take
+/// from once connected, played in at real time in place of the microphone's,
+/// then stopped.
 /// `KVAD_PHONE_RECORD` is a number of seconds to record from the microphone
 /// once connected, then stop, with the screen kept on; `KVAD_PHONE_MIC` the
 /// trial to hear with (`hearingTrials`). `KVAD_PHONE_SCAN` opens the
@@ -791,8 +940,15 @@ enum Script {
         if let model = env["KVAD_PHONE_MODEL"] { m.model = model }
         if let prompt = env["KVAD_PHONE_IMAGE"] {
             m.tab = .create
+            m.createKind = .image
             m.imagePrompt = prompt
             m.createImage()
+        }
+        if let prompt = env["KVAD_PHONE_VIDEO"] {
+            m.tab = .create
+            m.createKind = .video
+            m.videoPrompt = prompt
+            m.createVideo()
         }
         if let say = env["KVAD_PHONE_SAY"] {
             m.draft = say

@@ -26,7 +26,12 @@
     "image_fetch": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Images/kvad___bdbc76ccbacc", "id": 42 },
     "image_create": { "model": "stabilityai/sdxl-turbo", "prompt": "a lighthouse on a cliff at dusk, oil painting", "size": "832x1216", "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Images/kvad___bdbc76ccbacc" },
     "image_stop": {},
-    "image_delete": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Images/kvad___bdbc76ccbacc", "id": 42 }
+    "image_delete": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Images/kvad___bdbc76ccbacc", "id": 42 },
+    "videos": {},
+    "video_create": { "model": "Lightricks/LTX-2.5", "prompt": "waves breaking on the rocks below a lighthouse, gulls calling", "size": "768x512" },
+    "video_follow": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Videos/kvad___bdbc76ccbacc", "id": 7 },
+    "video_fetch": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Videos/kvad___bdbc76ccbacc", "id": 7, "poster": true },
+    "video_delete": { "folder": "/var/mobile/Containers/Data/Application/…/Library/Caches/Videos/kvad___bdbc76ccbacc", "id": 7 }
   },
   "events": {
     "ready": { "server": "kvad://bdbc76ccbacc…", "core": "0.1.0" },
@@ -99,6 +104,16 @@
     "image_stopped": {},
     "image_failed": { "error": "An image is still being made. Stop it first." },
     "image_deleted": { "id": 42 },
+    "videos": { "videos": [{ "id": "video_7", "object": "video", "model": "Lightricks/LTX-2.5", "status": "in_progress", "progress": 40, "created_at": 1764484800, "completed_at": null, "expires_at": null, "prompt": "waves breaking on the rocks below a lighthouse, gulls calling", "size": "768x512", "seconds": "4.04", "remixed_from_video_id": null, "error": null, "kvad": { "id": 7, "width": 768, "height": 512, "frames": 97, "fps": 24, "seed": 1234, "audio": true, "progress": 0.4, "phase": "denoising", "url": null, "thumbnail_url": null, "preview_url": "/v1/videos/video_7/content?variant=preview&at=400" } }] },
+    "videos_failed": { "error": "Not connected to a server." },
+    "video_created": { "video": { "id": "video_7", "object": "video", "model": "Lightricks/LTX-2.5", "status": "in_progress", "progress": 40, "created_at": 1764484800, "completed_at": null, "expires_at": null, "prompt": "waves breaking on the rocks below a lighthouse, gulls calling", "size": "768x512", "seconds": "4.04", "remixed_from_video_id": null, "error": null, "kvad": { "id": 7, "width": 768, "height": 512, "frames": 97, "fps": 24, "seed": 1234, "audio": true, "progress": 0.4, "phase": "denoising", "url": null, "thumbnail_url": null, "preview_url": "/v1/videos/video_7/content?variant=preview&at=400" } } },
+    "video_failed": { "error": "A video needs a model and a prompt." },
+    "video_updated": { "video": { "id": "video_7", "object": "video", "model": "Lightricks/LTX-2.5", "status": "in_progress", "progress": 40, "created_at": 1764484800, "completed_at": null, "expires_at": null, "prompt": "waves breaking on the rocks below a lighthouse, gulls calling", "size": "768x512", "seconds": "4.04", "remixed_from_video_id": null, "error": null, "kvad": { "id": 7, "width": 768, "height": 512, "frames": 97, "fps": 24, "seed": 1234, "audio": true, "progress": 0.4, "phase": "denoising", "url": null, "thumbnail_url": null, "preview_url": "/v1/videos/video_7/content?variant=preview&at=400" } } },
+    "video_preview": { "id": 7 },
+    "video_lost": { "id": 7, "error": "Following the video broke off: connection reset" },
+    "video_fetched": { "id": 7, "poster": true },
+    "video_fetch_failed": { "id": 7, "poster": false, "error": "there is no video 7" },
+    "video_deleted": { "id": 7 },
     "error": { "error": "No command is called dance." }
   }
 }

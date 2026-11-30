@@ -46,6 +46,8 @@ struct State {
     /// An image being made, and what stops it.
     painting: bool,
     paint_stop: Arc<AtomicBool>,
+    /// What stops following the videos being made, at a disconnect.
+    follow_stop: Arc<AtomicBool>,
     /// Counts connections. An answer for an earlier one, which a disconnect
     /// has since ended, is dropped.
     connection: u64,
@@ -92,6 +94,11 @@ impl Session {
             "image_create" => self.create_image(text("model"), text("prompt"), text("size"), text("folder")),
             "image_stop" => self.state.lock().unwrap().paint_stop.store(true, Ordering::Relaxed),
             "image_delete" => self.delete_image(text("folder"), args["id"].as_i64().unwrap_or(0)),
+            "videos" => self.videos(),
+            "video_create" => self.create_video(text("model"), text("prompt"), text("size")),
+            "video_follow" => self.follow_video(text("folder"), args["id"].as_i64().unwrap_or(0)),
+            "video_fetch" => self.fetch_video(text("folder"), args["id"].as_i64().unwrap_or(0), args["poster"].as_bool().unwrap_or(false)),
+            "video_delete" => self.delete_video(text("folder"), args["id"].as_i64().unwrap_or(0)),
             "network_changed" => {
                 if let Some(server) = self.state.lock().unwrap().server.as_ref() {
                     server.network_changed();
@@ -359,6 +366,110 @@ impl Session {
         });
     }
 
+    fn videos(&self) {
+        let Some(server) = self.server() else {
+            return (self.emit)(event("videos_failed", json!({ "error": "Not connected to a server." })));
+        };
+        let emit = self.emit.clone();
+        std::thread::spawn(move || match server.videos() {
+            Ok(videos) => emit(event("videos", json!({ "videos": videos }))),
+            Err(e) => emit(event("videos_failed", json!({ "error": e }))),
+        });
+    }
+
+    /// Asks for a video. The server makes it from then on: the app follows
+    /// it with `video_follow`, and may leave and come back.
+    fn create_video(&self, model: String, prompt: String, size: String) {
+        let prompt = prompt.trim().to_string();
+        let fail = |e: &str| (self.emit)(event("video_failed", json!({ "error": e })));
+        let Some(server) = self.server() else { return fail("Not connected to a server.") };
+        if prompt.is_empty() || model.is_empty() {
+            return fail("A video needs a model and a prompt.");
+        }
+        let emit = self.emit.clone();
+        std::thread::spawn(move || match server.film(&model, &prompt, &size) {
+            Ok(video) => emit(event("video_created", json!({ "video": video }))),
+            Err(e) => emit(event("video_failed", json!({ "error": e }))),
+        });
+    }
+
+    /// Video `id` at each change until it ends, with each step's rough look
+    /// written to `folder` as `<id>.preview.png`.
+    fn follow_video(&self, folder: String, id: i64) {
+        let (server, stop, connection) = {
+            let st = self.state.lock().unwrap();
+            let Some(server) = st.server.clone() else {
+                return (self.emit)(event("video_lost", json!({ "id": id, "error": "Not connected to a server." })));
+            };
+            (server, st.follow_stop.clone(), st.connection)
+        };
+        let (emit, state) = (self.emit.clone(), self.state.clone());
+        std::thread::spawn(move || {
+            let current = || state.lock().unwrap().connection == connection;
+            let preview = std::path::Path::new(&folder).join(format!("{id}.preview.png"));
+            let mut shown = String::new();
+            let result = server.follow(id, &stop, |video| {
+                if !current() {
+                    return;
+                }
+                let Some(video) = video else { return emit(event("video_deleted", json!({ "id": id }))) };
+                emit(event("video_updated", json!({ "video": video })));
+                // A new link at each step; the same one again is the same look.
+                let link = video["kvad"]["preview_url"].as_str().unwrap_or_default();
+                if !link.is_empty() && link != shown && !folder.is_empty() {
+                    if let Ok(png) = server.video_preview(link) {
+                        if std::fs::write(&preview, png).is_ok() {
+                            shown = link.to_string();
+                            emit(event("video_preview", json!({ "id": id })));
+                        }
+                    }
+                }
+            });
+            let _ = std::fs::remove_file(&preview);
+            if let Err(e) = result {
+                if current() {
+                    emit(event("video_lost", json!({ "id": id, "error": e })));
+                }
+            }
+        });
+    }
+
+    /// Video `id`'s poster frame, `<id>.png`, or its MP4, `<id>.mp4`, into
+    /// `folder`, unless it is there already.
+    fn fetch_video(&self, folder: String, id: i64, poster: bool) {
+        let fail = |e: &str| (self.emit)(event("video_fetch_failed", json!({ "id": id, "poster": poster, "error": e })));
+        let Some(server) = self.server() else { return fail("Not connected to a server.") };
+        if folder.is_empty() {
+            return fail("A video needs a folder to be kept in.");
+        }
+        let emit = self.emit.clone();
+        std::thread::spawn(move || {
+            let file = std::path::Path::new(&folder).join(format!("{id}.{}", if poster { "png" } else { "mp4" }));
+            match if file.exists() { Ok(()) } else { server.video_to(id, poster, &file) } {
+                Ok(()) => emit(event("video_fetched", json!({ "id": id, "poster": poster }))),
+                Err(e) => emit(event("video_fetch_failed", json!({ "id": id, "poster": poster, "error": e }))),
+            }
+        });
+    }
+
+    /// Video `id`, on the server and in `folder`; a video still being made
+    /// is stopped.
+    fn delete_video(&self, folder: String, id: i64) {
+        let Some(server) = self.server() else {
+            return (self.emit)(event("videos_failed", json!({ "error": "Not connected to a server." })));
+        };
+        let emit = self.emit.clone();
+        std::thread::spawn(move || match server.delete_video(id) {
+            Ok(()) => {
+                for ext in ["png", "mp4", "preview.png"] {
+                    let _ = std::fs::remove_file(std::path::Path::new(&folder).join(format!("{id}.{ext}")));
+                }
+                emit(event("video_deleted", json!({ "id": id })))
+            }
+            Err(e) => emit(event("videos_failed", json!({ "error": e }))),
+        });
+    }
+
     fn unpair(&self) {
         let Some(server) = self.state.lock().unwrap().server.clone() else {
             return (self.emit)(event("unpair_failed", json!({ "error": "Not connected to a server." })));
@@ -387,6 +498,7 @@ fn reset(state: &Mutex<State>) {
     let mut st = state.lock().unwrap();
     st.stop.store(true, Ordering::Relaxed);
     st.paint_stop.store(true, Ordering::Relaxed);
+    st.follow_stop.store(true, Ordering::Relaxed);
     let connection = st.connection + 1;
     *st = State { connection, ..State::default() };
 }

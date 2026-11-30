@@ -60,6 +60,10 @@ struct Held {
     events: u64,
     /// Settled events sent, with the offset each was heard to.
     log: Vec<(u64, String)>,
+    /// The session asked for speakers: each word is labelled a delta late,
+    /// the first five `A`, the rest `B`.
+    speakers: bool,
+    labelled: u64,
 }
 
 impl Held {
@@ -288,6 +292,10 @@ impl Fake {
                                 let m = h.event("conversation.item.input_audio_transcription.delta", json!({ "item_id": item, "delta": delta, "kvad": { "lag": 0.1, "offset": at } }));
                                 h.log.push((at, m.clone()));
                                 out.push(m);
+                                if h.speakers && h.words > 1 {
+                                    let n = h.words - 1;
+                                    out.push(label(h, n, &item));
+                                }
                                 out.push(h.event("kvad.transcription.partial", json!({ "item_id": item, "text": " w…", "kvad": { "lag": 0.1, "offset": at } })));
                             }
                         }
@@ -299,6 +307,7 @@ impl Fake {
                                 if v["session"]["audio"]["input"]["format"]["rate"] != RATE {
                                     self.wrong(format!("the session was set up as {v}"));
                                 }
+                                h.speakers = v["session"]["kvad"]["speakers"].as_bool().unwrap_or(false);
                                 out.push(h.event("session.updated", json!({})));
                             }
                             "kvad.input_audio_buffer.offset" => h.next = v["offset"].as_u64().unwrap(),
@@ -306,6 +315,10 @@ impl Fake {
                                 let item = format!("item_{}", h.item);
                                 let at = h.offset;
                                 let c = h.event("input_audio_buffer.committed", json!({ "item_id": item, "kvad": { "offset": at } }));
+                                if h.speakers && h.labelled < h.words {
+                                    let n = h.words;
+                                    out.push(label(h, n, &item));
+                                }
                                 let said = std::mem::take(&mut h.said);
                                 let d = h.event("conversation.item.input_audio_transcription.completed", json!({ "item_id": item, "transcript": said.trim(), "kvad": { "offset": at } }));
                                 h.log.push((at, c.clone()));
@@ -399,6 +412,13 @@ fn until(rx: &mpsc::Receiver<Value>, last: &str, secs: u64) -> Vec<Value> {
     }
 }
 
+/// The speaker event for this session's word `n`.
+fn label(h: &mut Held, n: u64, item: &str) -> String {
+    h.labelled = n;
+    let who = if h.first + n <= 5 { "A" } else { "B" };
+    h.event("kvad.transcription.speaker", json!({ "item_id": item, "speaker": who, "text": format!(" w{}", h.first + n), "kvad": { "offset": n * RATE } }))
+}
+
 fn settled(events: &[Value]) -> String {
     events.iter().filter(|e| name(e) == "speak_settled").map(|e| e["speak_settled"]["text"].as_str().unwrap()).collect()
 }
@@ -434,7 +454,7 @@ fn a_take_gives_its_words_each_once() {
     let (fake, addr) = Fake::start(Script::default());
     let dir = folder("whole");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "NbAiLab/nb-whisper-small", "no", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "NbAiLab/nb-whisper-small", "no", dir.to_str().unwrap(), false, false);
     assert_eq!(name(&rx.recv_timeout(Duration::from_secs(1)).unwrap()), "speak_started");
     let samples = play(&s, 0, 10.0);
     std::thread::sleep(Duration::from_millis(300));
@@ -459,11 +479,31 @@ fn a_take_gives_its_words_each_once() {
 }
 
 #[test]
+fn a_take_with_speakers_keeps_a_paragraph_a_turn() {
+    let (fake, addr) = Fake::start(Script::default());
+    let dir = folder("speakers");
+    let (s, rx) = speak();
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, true);
+    play(&s, 0, 10.0);
+    std::thread::sleep(Duration::from_millis(300));
+    s.stop();
+    let events = until(&rx, "speak_done", 20);
+    let take = &events.last().unwrap()["speak_done"]["take"];
+    assert_eq!(take["text"], "A: w1 w2 w3 w4 w5\n\nB: w6 w7 w8 w9 w10", "{events:?}");
+    // The app is sent the text whole each time, never a settled piece.
+    assert!(settled(&events).is_empty());
+    let shown: Vec<&str> = events.iter().filter(|e| name(e) == "speak_labelled").map(|e| e["speak_labelled"]["text"].as_str().unwrap()).collect();
+    assert_eq!(shown[0], "w1");
+    assert_eq!(*shown.last().unwrap(), take["text"].as_str().unwrap());
+    no_wrong(&fake);
+}
+
+#[test]
 fn a_socket_cut_mid_word_and_resumed_gives_the_take_of_one_never_cut() {
     let (fake, addr) = Fake::start(Script { cut_at: Some(RATE * 9 / 2), down_for: Duration::from_millis(300), ..Script::default() });
     let dir = folder("cut");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let samples = play(&s, 0, 10.0);
     std::thread::sleep(Duration::from_millis(1500));
     s.stop();
@@ -485,7 +525,7 @@ fn a_session_let_go_of_goes_on_live_in_a_new_one() {
     let (fake, addr) = Fake::start(Script { cut_at: Some(RATE * 7 / 2), forget: true, ..Script::default() });
     let dir = folder("forgot");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let samples = play(&s, 0, 10.0);
     std::thread::sleep(Duration::from_millis(1500));
     s.stop();
@@ -513,7 +553,7 @@ fn a_server_without_live_gets_the_take_whole_in_paragraphs() {
     let (fake, addr) = Fake::start(Script { no_live: true, quiet, ..Script::default() });
     let dir = folder("nolive");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let samples = play_with(&s, 0, 8.0, quiet);
     s.stop();
     let events = until(&rx, "speak_done", 30);
@@ -536,7 +576,7 @@ fn a_take_transcribed_again_keeps_its_paragraphs() {
     let (fake, addr) = Fake::start(Script { quiet, ..Script::default() });
     let dir = folder("again");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let samples = play_with(&s, 0, 8.0, quiet);
     std::thread::sleep(Duration::from_millis(300));
     s.stop();
@@ -572,7 +612,7 @@ fn a_pause_begins_a_paragraph() {
     let (fake, addr) = Fake::start(Script { quiet, ..Script::default() });
     let dir = folder("pause");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let samples = play_with(&s, 0, 11.0, quiet);
     std::thread::sleep(Duration::from_millis(300));
     s.stop();
@@ -590,7 +630,7 @@ fn a_stop_during_a_reconnect_loses_nothing() {
     let (fake, addr) = Fake::start(Script { cut_at: Some(RATE * 6), down_for: Duration::from_millis(1500), ..Script::default() });
     let dir = folder("stop");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let samples = play(&s, 0, 8.0);
     // Stopped while the server is down.
     std::thread::sleep(Duration::from_millis(300));
@@ -609,7 +649,7 @@ fn a_cancelled_take_leaves_nothing() {
     let (_fake, addr) = Fake::start(Script::default());
     let dir = folder("cancel");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let id = rx.recv_timeout(Duration::from_secs(1)).unwrap()["speak_started"]["id"].as_str().unwrap().to_string();
     play(&s, 0, 1.0);
     s.cancel();
@@ -619,7 +659,7 @@ fn a_cancelled_take_leaves_nothing() {
     // Nothing more comes of it, and a new take can begin.
     std::thread::sleep(Duration::from_millis(500));
     assert!(rx.try_iter().all(|e| !matches!(name(&e), "speak_done" | "speak_failed")));
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     assert_eq!(name(&rx.recv_timeout(Duration::from_secs(1)).unwrap()), "speak_started");
     s.cancel();
 }
@@ -652,7 +692,7 @@ fn a_take_of_a_room_is_kept_levelled() {
     let (_fake, addr) = Fake::start(Script::default());
     let dir = folder("level");
     let (s, rx) = speak();
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), true);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), true, false);
     assert_eq!(name(&rx.recv_timeout(Duration::from_secs(1)).unwrap()), "speak_started");
     // Words at -40 dBFS, 250 ms with 100 ms between, for 4 s.
     let tau = std::f64::consts::TAU;
@@ -675,12 +715,12 @@ fn a_take_of_a_room_is_kept_levelled() {
 fn a_take_wants_a_server_and_one_at_a_time() {
     let (s, rx) = speak();
     let dir = folder("one");
-    s.start(None, "", "", dir.to_str().unwrap(), false);
+    s.start(None, "", "", dir.to_str().unwrap(), false, false);
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), json!({ "speak_failed": { "error": "Not connected to a server.", "kept": false } }));
     let (_fake, addr) = Fake::start(Script::default());
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     assert_eq!(name(&rx.recv_timeout(Duration::from_secs(1)).unwrap()), "speak_started");
-    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false);
+    s.start(Some(Server::new(&addr, None).unwrap()), "", "", dir.to_str().unwrap(), false, false);
     let e = rx.try_iter().find(|e| name(e) == "speak_failed").expect("a second take refused");
     assert_eq!(e["speak_failed"]["kept"], false);
     s.cancel();
@@ -714,7 +754,7 @@ fn a_take_with_a_running_server() {
     let dir = folder("live");
     let (s, rx) = speak();
     let server = || Some(Server::new(&url, None).unwrap());
-    s.start(server(), &model, "no", dir.to_str().unwrap(), false);
+    s.start(server(), &model, "no", dir.to_str().unwrap(), false, false);
     // `KVAD_PHONE_TEST_BACKLOG` seconds of it at once first, as a session
     // begun again after a restart is sent what was said meanwhile.
     let backlog: u64 = env("KVAD_PHONE_TEST_BACKLOG", "0").parse().unwrap();

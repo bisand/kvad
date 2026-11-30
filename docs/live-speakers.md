@@ -19,8 +19,15 @@ chose.
   before.
 - **`Live` times its settled words** when the request asks for words: one
   more decoder pass over the window's settled text through the alignment
-  heads (`align`, the file path's arithmetic), dealt to the words settled
-  by this update. `Update::words`.
+  heads (`align::token_frames`, the file path's arithmetic), each word
+  from its first token's start to the next word's. The words are `Live`'s
+  own, its settled tokens grouped as it settles them, so an update's words
+  joined are its settled text to the letter. (The first version dealt the
+  alignment pass's own words to the update, which group differently: a
+  word could straddle what was settled before and now, and its tail was
+  never in a speaker run. The phone, which checks that the runs are the
+  deltas, showed a stray "k" and a closing "en.". Punctuation settled after
+  its word goes with the word's speaker.) `Update::words`.
 - **`speakers::Labels`**: the stream's probabilities, and the settled
   words waiting for a speaker. A word is labelled by the offline rule
   (`speaker_of`: most covered, else the nearest turn within half a
@@ -237,9 +244,11 @@ not worth changing.
 
 ## Left out
 
-- **The phone's UI.** The web's mic tab draws them (its Speakers switch
-  asks for them): each settled run under its speaker as `A:`, `B:`, …,
-  and the settled text not yet labelled after them.
+- **The phone's labels are plain text** (`A: …`), not bold as the web's. Both clients draw them (the web's mic
+  tab and Kvad for iPhone's Speak, each by its Speakers switch): a
+  paragraph a turn, `A: …`, and the settled text not yet labelled after
+  it. The phone keeps the take's text so, labels and all; a session the
+  server lets go of mid-take names its speakers from A again.
 - **Memory accounting**: the diarizer is held outside the resident
   models' accounting, as the offline path already holds it: ~400 MB on
   the host, whose blocks sit idle once the GPU has its own 200 MB of f16.

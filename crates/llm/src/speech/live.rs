@@ -43,7 +43,7 @@
 
 use super::align::Word;
 use super::mel::{self, SAMPLE_RATE};
-use super::transcribe::{Request, Segment, Transcriber, TIME_STEP};
+use super::transcribe::{Request, Transcriber, TIME_STEP};
 use super::Heard;
 use crate::sampler::Sampler;
 
@@ -311,34 +311,43 @@ impl Live {
     }
 
     /// The words of `settled[from..]`, timed in the window `heard` is of,
-    /// whose first `n` samples are the audio's, read after the settled
-    /// tokens before them: nothing unless the request asks for words. The
-    /// last word may run on to the end of the window: the partial is not
-    /// timed with them, since a word the two share is then dealt twice.
+    /// whose first `n` samples are the audio's: nothing unless the request
+    /// asks for words.
+    ///
+    /// A word here is a word as this module settles them ([`words`]), its
+    /// text its own tokens', so the words' text joined is the update's
+    /// settled text to the letter: what a speaker run says must be the
+    /// deltas again. The alignment pass's own words (`align::split`) are
+    /// grouped otherwise, and one could straddle what was settled before
+    /// and what is settled now, its tail then never sent. So only its
+    /// arithmetic is used: when each token starts. A word runs from its
+    /// first token's start to the next word's; the last settled word, with
+    /// nothing written after it, to where speech stops being heard.
     fn time(&self, tr: &Transcriber, heard: &Heard, language: u32, from: usize, n: usize) -> Res<Vec<Word>> {
         if !self.request.words || from >= self.settled.len() {
             return Ok(Vec::new());
         }
         let t = &tr.tokens;
         let sot: Vec<u32> = tr.start(language, &self.request).into_iter().filter(|&i| i != t.no_timestamps).collect();
-        let sr = SAMPLE_RATE as f32;
-        let (start, end) = (self.before as f32 / sr, (self.before + n) as f32 / sr);
-        let segment = |tokens: &[u32]| Segment {
-            start,
-            end,
-            text: String::new(),
-            tokens: tokens.to_vec(),
-            temperature: 0.0,
-            avg_logprob: 0.0,
-            no_speech_prob: 0.0,
-            words: Vec::new(),
-            speaker: None,
-        };
-        // Two segments, so the words come back dealt to the settled before
-        // and the settled now.
-        let mut segments = [segment(&self.settled[..from]), segment(&self.settled[from..])];
-        tr.time_words(heard, &sot, &mut segments, n / mel::HOP, start, &mut 0.0)?;
-        Ok(std::mem::take(&mut segments[1].words))
+        let mut tokens = sot.clone();
+        tokens.push(t.no_timestamps);
+        tokens.extend_from_slice(&self.settled);
+        tokens.push(t.eot);
+        let weights = tr.on_pool(|| tr.model.attention(&tokens, heard, &t.heads))?;
+        let frames = weights.len() / (t.heads.len() * tokens.len());
+        let starts = super::align::token_frames(&weights, t.heads.len(), tokens.len(), frames, n / mel::HOP / 2, sot.len());
+        let at = |k: usize| self.before as f32 / SAMPLE_RATE as f32 + starts[k] as f32 / 50.0;
+        words(tr, &self.settled)
+            .into_iter()
+            .filter(|w| w.end > from)
+            // A word begun before `from` gives only what is new, from where
+            // that starts: the punctuation an update can settle after the
+            // word, which goes with it, letters agreeing before the comma does.
+            .map(|w| {
+                let first = w.start.max(from);
+                Ok(Word { word: tr.text(&self.settled[first..w.end])?, start: at(first), end: at(w.end) })
+            })
+            .collect()
     }
 
     /// Keep no more context than a window can be read after.

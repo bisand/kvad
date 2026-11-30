@@ -27,8 +27,15 @@
 //! The pauses are found in the audio as it comes ([`Quiet`]), and a settled
 //! word heard after one ends goes down after a blank line. A take sent whole
 //! has its paragraphs from the gaps between Whisper's segments instead.
-//! Who is speaking would begin one too, once kvad can tell speakers apart
-//! (docs/diarization-plan.md).
+//!
+//! **Speakers.** A take begun with speakers asks the session for them
+//! (`kvad: {speakers: true}`, docs/live-speakers.md), and the server labels
+//! the settled text a moment after it settles: `kvad.transcription.speaker`
+//! runs, whose text joined is the deltas again. Then the take's text is a
+//! paragraph a turn, `A: …`, with what is settled and not yet labelled
+//! after the last, and the app is sent it whole ([`Labels`]) where it is
+//! otherwise sent each settled piece. Pauses make no paragraphs then: turns
+//! do.
 //!
 //! Every take is a WAV and a JSON file beside it, named by the millisecond
 //! it began, in the folder the app gives. The app makes that folder, with
@@ -116,6 +123,8 @@ struct Take {
     model: String,
     language: String,
     server: String,
+    /// Whether the live session labels who says what.
+    speakers: bool,
     /// Where the samples go. `None` once the take has ended, when audio
     /// that still comes is dropped.
     writer: Mutex<Option<File>>,
@@ -236,7 +245,7 @@ impl Speak {
 
     /// Begins a take in `folder`, live through `server`. The app starts its
     /// microphone once this returns: the take's file is there by then.
-    pub fn start(&self, server: Option<Server>, model: &str, language: &str, folder: &str, level: bool) {
+    pub fn start(&self, server: Option<Server>, model: &str, language: &str, folder: &str, level: bool, speakers: bool) {
         let fail = |e: String| (self.emit)(event("speak_failed", json!({ "error": e, "kept": false })));
         let Some(server) = server else { return fail("Not connected to a server.".into()) };
         let mut current = self.take.lock().unwrap();
@@ -269,6 +278,7 @@ impl Speak {
             model: model.to_string(),
             language: language.to_string(),
             server: server.name().to_string(),
+            speakers,
             writer: Mutex::new(Some(writer)),
             recorded: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -668,6 +678,8 @@ struct Live {
     seen: HashSet<String>,
     /// The take's text so far, every session's, with its paragraphs.
     text: String,
+    /// With speakers: the text as turns.
+    labels: Labels,
     /// The take's sample up to which pauses have made their paragraphs.
     broke_to: u64,
     /// The commit is in: the server said `committed`, or a resumed session
@@ -700,6 +712,7 @@ impl Live {
             sent: 0,
             seen: HashSet::new(),
             text: String::new(),
+            labels: Labels::default(),
             broke_to: 0,
             committed: false,
             owed: None,
@@ -827,6 +840,9 @@ impl Live {
         self.id = None;
         self.seen.clear();
         self.committed = false;
+        // The new session names its speakers afresh, from the words after
+        // these, which the old one will not label now.
+        self.labels.orphan();
     }
 
     fn offline(&mut self, why: String) -> End {
@@ -1014,10 +1030,13 @@ impl Live {
                     if !t.language.is_empty() {
                         transcription["language"] = t.language.clone().into();
                     }
-                    let update = json!({ "type": "session.update", "session": { "type": "transcription", "audio": { "input": {
+                    let mut update = json!({ "type": "session.update", "session": { "type": "transcription", "audio": { "input": {
                         "format": { "type": "audio/pcm", "rate": RATE },
                         "transcription": transcription,
                     }}}});
+                    if t.speakers {
+                        update["session"]["kvad"] = json!({ "speakers": true });
+                    }
                     self.outbox.push(update);
                 }
                 // Where the frames that follow begin.
@@ -1029,6 +1048,12 @@ impl Live {
                 if !again(&mut self.seen) {
                     let delta = v["delta"].as_str().unwrap_or_default();
                     self.settled_to = v["kvad"]["offset"].as_u64().unwrap_or(self.settled_to);
+                    if self.take.speakers {
+                        self.labels.settled(delta);
+                        self.text = self.labels.text();
+                        (self.emit)(event("speak_labelled", json!({ "text": self.text, "lag": lag })));
+                        return Heard::On;
+                    }
                     // Heard after a pause ended: a new paragraph.
                     let heard = self.origin + self.settled_to;
                     let paragraph = !self.text.trim().is_empty() && self.take.quiet.lock().unwrap().ended_between(self.broke_to, heard);
@@ -1036,6 +1061,14 @@ impl Live {
                     let piece = if paragraph { format!("\n\n{}", delta.trim_start()) } else { delta.to_string() };
                     self.text.push_str(&piece);
                     (self.emit)(event("speak_settled", json!({ "text": piece, "lag": lag })));
+                }
+                Heard::On
+            }
+            "kvad.transcription.speaker" => {
+                if !again(&mut self.seen) {
+                    self.labels.said(v["speaker"].as_str().unwrap_or_default(), v["text"].as_str().unwrap_or_default());
+                    self.text = self.labels.text();
+                    (self.emit)(event("speak_labelled", json!({ "text": self.text, "lag": lag })));
                 }
                 Heard::On
             }
@@ -1072,6 +1105,64 @@ impl Live {
             }
             _ => Heard::On,
         }
+    }
+}
+
+/// A take's settled text as turns: who said each run, in order, and the
+/// text settled after the last run, not yet labelled.
+#[derive(Default)]
+struct Labels {
+    /// `(speaker, text)`, a speaker's runs in a row joined; an empty
+    /// speaker is text no session will label.
+    turns: Vec<(String, String)>,
+    unlabelled: String,
+}
+
+impl Labels {
+    fn settled(&mut self, delta: &str) {
+        self.unlabelled.push_str(delta);
+    }
+
+    /// A run labelled: the start of what was not, the server says.
+    fn said(&mut self, speaker: &str, text: &str) {
+        let rest = match self.unlabelled.strip_prefix(text) {
+            Some(rest) => rest.to_string(),
+            // Not the text it should be: the run is kept as said, and what
+            // waited is dropped as far as the run is long.
+            None => self.unlabelled.chars().skip(text.chars().count()).collect(),
+        };
+        self.unlabelled = rest;
+        match self.turns.last_mut() {
+            Some((who, said)) if who == speaker => said.push_str(text),
+            _ => self.turns.push((speaker.to_string(), text.to_string())),
+        }
+    }
+
+    /// What waits will never be labelled: a paragraph of its own, with no
+    /// speaker.
+    /// shortcut: a new session names its speakers from A again, who may not be the old session's A; map them by voice if sessions are lost mid-take often.
+    fn orphan(&mut self) {
+        if !self.unlabelled.trim().is_empty() {
+            self.turns.push((String::new(), std::mem::take(&mut self.unlabelled)));
+        }
+        self.unlabelled.clear();
+    }
+
+    /// The text as the app shows it and the take keeps it: a paragraph a
+    /// turn, `A: …`, and what waits after.
+    fn text(&self) -> String {
+        let mut paragraphs: Vec<String> = self
+            .turns
+            .iter()
+            .map(|(who, said)| match who.is_empty() {
+                true => said.trim().to_string(),
+                false => format!("{who}: {}", said.trim()),
+            })
+            .collect();
+        if !self.unlabelled.trim().is_empty() {
+            paragraphs.push(self.unlabelled.trim().to_string());
+        }
+        paragraphs.join("\n\n")
     }
 }
 
@@ -1125,6 +1216,26 @@ mod tests {
             }
         }
         q.pauses().iter().map(|&(a, b)| (a as f64 / RATE as f64, b as f64 / RATE as f64)).collect()
+    }
+
+    #[test]
+    fn labels_make_a_paragraph_a_turn_with_what_waits_after() {
+        let mut l = Labels::default();
+        l.settled(" Hei, alle.");
+        l.settled(" Takk. Før vi");
+        assert_eq!(l.text(), "Hei, alle. Takk. Før vi");
+        l.said("A", " Hei, alle.");
+        l.said("B", " Takk.");
+        assert_eq!(l.text(), "A: Hei, alle.\n\nB: Takk.\n\nFør vi");
+        l.settled(" begynner.");
+        l.said("B", " Før vi begynner.");
+        assert_eq!(l.text(), "A: Hei, alle.\n\nB: Takk. Før vi begynner.");
+        // A session lost: what waits stays, unlabelled, and labels go on after it.
+        l.settled(" Ja.");
+        l.orphan();
+        l.settled(" Nei.");
+        l.said("A", " Nei.");
+        assert_eq!(l.text(), "A: Hei, alle.\n\nB: Takk. Før vi begynner.\n\nJa.\n\nA: Nei.");
     }
 
     #[test]

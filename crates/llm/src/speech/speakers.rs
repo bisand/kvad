@@ -179,7 +179,10 @@ impl Labels {
             if !all && w.end as f64 + NEAREST > covered {
                 break;
             }
-            let who = self.speaker_of(w.start as f64, w.end as f64).or(self.last);
+            // Punctuation settled after its word goes with the word, however
+            // it is timed: Whisper's tokens for it look at what follows.
+            let bare = !w.word.chars().any(char::is_alphanumeric);
+            let who = if bare && self.last.is_some() { self.last } else { self.speaker_of(w.start as f64, w.end as f64).or(self.last) };
             let Some(k) = who else {
                 unknown += 1;
                 continue;
@@ -366,6 +369,10 @@ mod tests {
         frames(&mut l, 100, 0);
         let got = l.labelled(false);
         assert_eq!(got.iter().map(|(w, x)| (w.as_str(), x.word.as_str())).collect::<Vec<_>>(), [("A", " to"), ("B", " tre")]);
+        // Punctuation goes with the word before it, even timed in A's turn.
+        l.settled([word(".", 0.2, 0.3)]);
+        frames(&mut l, 100, 0);
+        assert_eq!(l.labelled(false)[0].0, "B");
         // A word nobody's turn comes near takes the speaker before it, and
         // the end of a turn labels what waits however little is known.
         l.settled([word(" fire", 30.0, 30.4)]);

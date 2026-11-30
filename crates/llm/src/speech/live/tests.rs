@@ -35,6 +35,23 @@ fn settled_text_is_the_script_and_never_changes() {
     assert_eq!(settled, script_text(40));
 }
 
+/// With words asked for, an update's words are its settled text to the
+/// letter, cuts and all: a speaker run made of them is the deltas again.
+#[test]
+fn the_words_are_the_settled_text() {
+    let tr = Script::transcriber();
+    let mut live = Live::new(&tr, &Request { words: true, ..Request::default() }).unwrap();
+    for second in 1..=40 {
+        live.push(&sound(1.0));
+        let u = live.update(&tr).unwrap();
+        let joined: String = u.words.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(joined, u.settled, "at {second} s");
+        assert!(u.words.windows(2).all(|w| w[0].start <= w[1].start), "at {second} s");
+    }
+    let u = live.finish(&tr).unwrap();
+    assert_eq!(u.words.iter().map(|w| w.word.as_str()).collect::<String>(), u.settled);
+}
+
 /// The same words punctuated differently each update, as Whisper writes a
 /// "Ja" heard on its own in a meeting: they are agreed, and settle a second
 /// behind, as unpunctuated ones do. Compared as written, none would settle

@@ -406,7 +406,7 @@ final class AppModel {
         speakNotice = ""
         speakPaused = false
         recording = .starting
-        Core.send("speak_start", ["model": speakModel, "language": speakLanguage, "folder": folder, "level": hearing.level])
+        Core.send("speak_start", ["model": speakModel, "language": speakLanguage, "folder": folder, "level": hearing.level, "speakers": speakSpeakers])
     }
 
     func stopTake() {
@@ -761,6 +761,11 @@ final class AppModel {
             self.lag = lag
         case let .speakPartial(text, lag):
             partial = text
+            self.lag = lag
+        case let .speakLabelled(text, lag):
+            // With speakers, the core sends the settled text whole, a
+            // paragraph a turn.
+            settled = text
             self.lag = lag
         case let .speakLink(state, why):
             speakLink = state

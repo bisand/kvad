@@ -907,7 +907,8 @@ final class AppModel {
 /// a prompt to make an image of, and `KVAD_PHONE_VIDEO` one to make a video
 /// of. `KVAD_PHONE_SPEAK` is a WAV (16 kHz mono 16-bit) to record a take
 /// from once connected, played in at real time in place of the microphone's,
-/// then stopped.
+/// then stopped, in the language `KVAD_PHONE_LANGUAGE` names (Whisper's
+/// code; Norwegian unless it is given).
 /// `KVAD_PHONE_RECORD` is a number of seconds to record from the microphone
 /// once connected, then stop, with the screen kept on; `KVAD_PHONE_MIC` the
 /// trial to hear with (`hearingTrials`). `KVAD_PHONE_SCAN` opens the
@@ -938,6 +939,7 @@ enum Script {
             m.tab = [Tab.chat, .speak, .create, .models, .more][min(max(tab, 0), 4)]
         }
         if let model = env["KVAD_PHONE_MODEL"] { m.model = model }
+        if let language = env["KVAD_PHONE_LANGUAGE"] { m.speakLanguage = language }
         if let prompt = env["KVAD_PHONE_IMAGE"] {
             m.tab = .create
             m.createKind = .image

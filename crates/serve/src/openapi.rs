@@ -826,6 +826,11 @@ pub const ENDPOINTS: &[Endpoint] = &[
                 received."),
             ("kvad.transcription.partial", "`{item_id, text, kvad}`: the guess at the words after \
                 the settled ones. Each replaces the last."),
+            ("kvad.transcription.speaker", "`{item_id, speaker, text, start, end}`, with \
+                `session.kvad.speakers` true: a run of settled text one speaker said, `A`, `B`, … \
+                by who was heard first, `start` and `end` in seconds since the session began. \
+                Their `text`, joined, is the deltas again, a second or two behind them. Never \
+                changes once sent (Nemotron-3-Diarization, up to eight speakers)."),
             ("input_audio_buffer.committed", "`{item_id, previous_item_id}`, after a commit."),
             ("conversation.item.input_audio_transcription.completed", "`{item_id, content_index, \
                 transcript}`: the turn's whole text, and under `kvad` its `language`."),

@@ -41,8 +41,9 @@
 //! (that one needs the window to run into the token limit, and a live
 //! update must not).
 
+use super::align::Word;
 use super::mel::{self, SAMPLE_RATE};
-use super::transcribe::{Request, Transcriber, TIME_STEP};
+use super::transcribe::{Request, Segment, Transcriber, TIME_STEP};
 use super::Heard;
 use crate::sampler::Sampler;
 
@@ -103,6 +104,10 @@ pub struct Update {
     pub forced: bool,
     /// The model took the window for silence.
     pub silent: bool,
+    /// The settled text's words with their times, in seconds since the
+    /// session began, when the request asks for words: one more decoder
+    /// pass over the window's settled text.
+    pub words: Vec<Word>,
 }
 
 impl Live {
@@ -175,6 +180,7 @@ impl Live {
         let heard = self.hear(tr, self.window.len())?;
         let language = self.language_id(tr, &heard)?;
         let plain = tr.start(language, &self.request);
+        let from = self.settled.len();
         let sampler = &mut self.sampler;
         let (context, settled) = (&self.context, &self.settled);
         let w = tr.on_pool(|| tr.window(&heard, context, &plain, settled, Some(LAP), 0.0, sampler))?;
@@ -213,6 +219,7 @@ impl Live {
         u.partial = tr.text(&guess[upto..])?;
         self.settled = guess[..upto].to_vec();
         self.last = guess;
+        u.words.extend(self.time(tr, &heard, language, from, self.window.len())?);
 
         if !finishing && self.window.len() as f32 / SAMPLE_RATE as f32 > CUT {
             // Where to finish the window: one timed decode of what was just
@@ -251,7 +258,9 @@ impl Live {
         // Silence with nothing settled is let go of, as an update lets it go.
         if !(self.settled.is_empty() && w.silent()) {
             u.settled.push_str(&tr.text(&w.tokens[self.settled.len()..])?);
+            let from = self.settled.len();
             self.settled = w.tokens;
+            u.words.extend(self.time(tr, &heard, language, from, mel::N_SAMPLES)?);
             let timed = self.timed(tr, &heard, language)?;
             if let Some((i, at)) = cut(tr, &timed, &self.settled) {
                 cut_at = Some(((at * SAMPLE_RATE as f32) as usize).min(mel::N_SAMPLES));
@@ -299,6 +308,37 @@ impl Live {
         let timed = tr.start(language, &Request { timestamps: true, ..self.request.clone() });
         let (sampler, context) = (&mut self.sampler, &self.context);
         Ok(tr.on_pool(|| tr.window(heard, context, &timed, &[], Some(LAP), 0.0, sampler))?.tokens)
+    }
+
+    /// The words of `settled[from..]`, timed in the window `heard` is of,
+    /// whose first `n` samples are the audio's, read after the settled
+    /// tokens before them: nothing unless the request asks for words. The
+    /// last word may run on to the end of the window: the partial is not
+    /// timed with them, since a word the two share is then dealt twice.
+    fn time(&self, tr: &Transcriber, heard: &Heard, language: u32, from: usize, n: usize) -> Res<Vec<Word>> {
+        if !self.request.words || from >= self.settled.len() {
+            return Ok(Vec::new());
+        }
+        let t = &tr.tokens;
+        let sot: Vec<u32> = tr.start(language, &self.request).into_iter().filter(|&i| i != t.no_timestamps).collect();
+        let sr = SAMPLE_RATE as f32;
+        let (start, end) = (self.before as f32 / sr, (self.before + n) as f32 / sr);
+        let segment = |tokens: &[u32]| Segment {
+            start,
+            end,
+            text: String::new(),
+            tokens: tokens.to_vec(),
+            temperature: 0.0,
+            avg_logprob: 0.0,
+            no_speech_prob: 0.0,
+            words: Vec::new(),
+            speaker: None,
+        };
+        // Two segments, so the words come back dealt to the settled before
+        // and the settled now.
+        let mut segments = [segment(&self.settled[..from]), segment(&self.settled[from..])];
+        tr.time_words(heard, &sot, &mut segments, n / mel::HOP, start, &mut 0.0)?;
+        Ok(std::mem::take(&mut segments[1].words))
     }
 
     /// Keep no more context than a window can be read after.

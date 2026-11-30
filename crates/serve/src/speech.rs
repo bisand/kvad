@@ -232,7 +232,7 @@ async fn listen(who: Identity, headers: &HeaderMap, state: State, body: &[u8], t
 ///
 /// shortcut: held outside the resident models' memory accounting (about
 /// 400 MB at f32); account for it when the diarizer is a model to choose.
-fn diarizer() -> Result<std::sync::Arc<kvad::speech::nemotron::Nemotron>, Fail> {
+pub(crate) fn diarizer() -> Result<std::sync::Arc<kvad::speech::nemotron::Nemotron>, Fail> {
     use kvad::speech::nemotron::{Nemotron, REPO};
     static LOADED: std::sync::Mutex<Option<std::sync::Arc<Nemotron>>> = std::sync::Mutex::new(None);
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());

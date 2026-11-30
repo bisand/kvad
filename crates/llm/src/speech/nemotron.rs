@@ -61,7 +61,7 @@ const LOG_GUARD: f32 = 1.0 / 16_777_216.0;
 const PREEMPHASIS: f32 = 0.97;
 
 /// The sizes `config.json` gives, and the speaker cache's policy.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     pub n_mels: usize,
     /// Spectrogram frames a step: 8.
@@ -80,6 +80,9 @@ pub struct Config {
     /// Offline sizes of the FIFO, and how many steps leave it at a time.
     pub fifo: usize,
     pub update: usize,
+    /// The same two when streaming, from `streaming_config`.
+    pub stream_fifo: usize,
+    pub stream_update: usize,
     /// Steps the cache holds, and the silence steps each speaker is given.
     pub cache: usize,
     pub silence: usize,
@@ -118,6 +121,8 @@ impl Config {
             right: num(v, "chunk_right_context")?,
             fifo: num(v, "fifo_length")?,
             update: num(v, "speaker_cache_update_period")?,
+            stream_fifo: num(s, "fifo_length")?,
+            stream_update: num(s, "speaker_cache_update_period")?,
             cache: num(s, "speaker_cache_length")?,
             silence: num(s, "speaker_cache_silence_frames_per_speaker")?,
             threshold: float(s, "prediction_score_threshold")?,
@@ -401,32 +406,162 @@ impl Nemotron {
 
     fn offline(&self, audio: &[f32], progress: &mut (dyn FnMut(f32, f32) + Send)) -> Vec<f32> {
         let c = &self.config;
-        let (features, valid) = features(audio, c.n_mels);
-        let embeds = self.embed(&features);
-        drop(features);
-        let steps = embeds.len() / c.d;
-        // A step is the recording's if its first frame is.
-        let real = valid.div_ceil(c.stack);
-        let mut cache = Cache::new(c);
-        let mut probs = Vec::with_capacity(steps * c.stack * c.speakers);
-        for start in (0..steps).step_by(c.chunk) {
-            let end = (start + c.chunk).min(steps);
-            let reach = (end + c.right).min(steps);
-            let before = cache.len();
-            let mut input = Vec::with_capacity((before + reach - start) * c.d);
-            input.extend_from_slice(&cache.embeds);
-            input.extend_from_slice(&cache.fifo);
-            input.extend_from_slice(&embeds[start * c.d..reach * c.d]);
-            let n = input.len() / c.d;
-            let keys = n - (reach - real.min(reach));
-            let logits = self.head(&self.encode(&input, keys));
-            cache.update(&self.silence, &input, &pool(&logits, c, keys), end - start);
-            let out = &logits[before * c.stack * c.speakers..(before + end - start) * c.stack * c.speakers];
-            probs.extend(out.iter().map(|&x| sigmoid(x)));
-            progress((end * c.stack) as f32 / 100.0, (steps * c.stack) as f32 / 100.0);
+        let mut stream = self.stream_sized(c.chunk, c.right, c.fifo, c.update);
+        let piece = c.chunk * c.stack * mel::HOP;
+        let mut probs = Vec::with_capacity((audio.len() / mel::HOP) * c.speakers);
+        for (i, p) in audio.chunks(piece).enumerate() {
+            probs.extend(stream.run(self, p));
+            progress(((i * piece + p.len()) / mel::HOP) as f32 / 100.0, (audio.len() / mel::HOP) as f32 / 100.0);
         }
-        probs.truncate(valid * c.speakers);
+        probs.extend(stream.end(self));
         probs
+    }
+
+    /// A stream at the live sizes: `chunk` steps scored a run, `right` more
+    /// read after them, and the FIFO and cache `streaming_config` gives. A
+    /// frame's probabilities come out `(chunk + right) × 80 ms` after it is
+    /// heard at the latest: 6 and 7 are the card's 1.04 s.
+    pub fn stream(&self, chunk: usize, right: usize) -> Stream {
+        let c = &self.config;
+        self.stream_sized(chunk, right, c.stream_fifo, c.stream_update)
+    }
+
+    /// A stream of any sizes: `fifo` steps read before each chunk besides
+    /// the cache, and `update` of them moved to the cache at a time.
+    pub fn stream_sized(&self, chunk: usize, right: usize, fifo: usize, update: usize) -> Stream {
+        let c = Config { chunk, right, fifo, update, ..self.config.clone() };
+        Stream { cache: Cache::new(&c), c, audio: Vec::new(), base: 0, received: 0, frames: Vec::new(), next: 0, steps: Vec::new(), scored: 0, given: 0 }
+    }
+}
+
+/// Nemotron over audio as it arrives: the offline loop, run whenever a
+/// chunk and its look-ahead have been heard. A frame's probabilities, once
+/// given, never change, and a speaker keeps its number from one run to the
+/// next through the speaker cache. Pushed the whole of a recording, at the
+/// offline sizes, it gives what [`Nemotron::diarize`] gives, which is how
+/// that is built.
+pub struct Stream {
+    c: Config,
+    /// Samples from `base` on: what the next spectrogram frames are read from.
+    audio: Vec<f32>,
+    base: usize,
+    received: usize,
+    /// Spectrogram frames not yet a whole step, and the next frame to make.
+    frames: Vec<f32>,
+    next: usize,
+    /// Steps not yet scored, `[n][d]`, and how many were.
+    steps: Vec<f32>,
+    scored: usize,
+    cache: Cache,
+    /// 10 ms frames of probabilities given out.
+    given: usize,
+}
+
+impl Stream {
+    /// More audio, 16 kHz mono: the probabilities, `[frames][speakers]`, of
+    /// the frames that follow the ones given before, as far as they can now
+    /// be known. Often none.
+    pub fn run(&mut self, model: &Nemotron, samples: &[f32]) -> Vec<f32> {
+        self.audio.extend_from_slice(samples);
+        self.received += samples.len();
+        // A frame is whole once its window's last sample has come.
+        let half = WIN / 2;
+        let whole = if self.received >= half { (self.received - half) / mel::HOP + 1 } else { 0 };
+        model.pool.install(|| {
+            self.spectrum(whole);
+            self.embed(model, false);
+            let mut out = Vec::new();
+            while self.steps.len() / self.c.d >= self.c.chunk + self.c.right {
+                out.extend(self.score(model, self.c.chunk, self.c.chunk + self.c.right, usize::MAX));
+            }
+            out
+        })
+    }
+
+    /// The end of the audio: the rest scored, as the offline loop ends a
+    /// recording, the last frames read with zeros after them.
+    pub fn end(&mut self, model: &Nemotron) -> Vec<f32> {
+        let (valid, given) = (self.received / mel::HOP, self.given);
+        model.pool.install(|| {
+            self.spectrum(valid);
+            // The frame after the last, which centring adds and nothing of
+            // the recording's reaches.
+            self.frames.extend(std::iter::repeat_n(0.0, self.c.n_mels));
+            self.embed(model, true);
+            let mut real = valid.div_ceil(self.c.stack).saturating_sub(self.scored);
+            let mut out = Vec::new();
+            while !self.steps.is_empty() {
+                let n = self.steps.len() / self.c.d;
+                let chunk = self.c.chunk.min(n);
+                out.extend(self.score(model, chunk, (chunk + self.c.right).min(n), real));
+                real = real.saturating_sub(chunk);
+            }
+            out.truncate(valid.saturating_sub(given) * self.c.speakers);
+            self.given = given + out.len() / self.c.speakers;
+            out
+        })
+    }
+
+    /// A stream that has heard nothing and will be given nothing, for
+    /// tests of what is built on one.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Stream {
+        let c = Config { speakers: 1, ..Config::default() };
+        Stream { cache: Cache::new(&c), c, audio: Vec::new(), base: 0, received: 0, frames: Vec::new(), next: 0, steps: Vec::new(), scored: 0, given: 0 }
+    }
+
+    /// Seconds of audio whose probabilities have been given.
+    pub fn covered(&self) -> f32 {
+        (self.given * mel::HOP) as f32 / mel::SAMPLE_RATE as f32
+    }
+
+    /// Spectrogram frames up to `upto`, read from `audio`, which keeps the
+    /// two frames before the next: the window of the next reaches back 200
+    /// samples, and its first sample is sharpened by the one before.
+    fn spectrum(&mut self, upto: usize) {
+        if upto <= self.next {
+            return;
+        }
+        let n = self.c.n_mels;
+        let first = self.base / mel::HOP;
+        let (f, _) = features(&self.audio, n);
+        self.frames.extend_from_slice(&f[(self.next - first) * n..(upto - first) * n]);
+        self.next = upto;
+        let keep = self.next.saturating_sub(2) * mel::HOP;
+        self.audio.drain(..keep - self.base);
+        self.base = keep;
+    }
+
+    /// Whole steps of the frames made, and with `all`, the last part of one
+    /// too, padded with zeros.
+    fn embed(&mut self, model: &Nemotron, all: bool) {
+        let row = self.c.n_mels * self.c.stack;
+        let take = if all { self.frames.len() } else { self.frames.len() / row * row };
+        if take > 0 {
+            self.steps.extend(model.embed(&self.frames[..take]));
+            self.frames.drain(..take);
+        }
+    }
+
+    /// One run: the first `chunk` waiting steps scored, read with the cache
+    /// and FIFO before them and up to `reach` steps in all, of which the
+    /// first `real` are the recording's.
+    fn score(&mut self, model: &Nemotron, chunk: usize, reach: usize, real: usize) -> Vec<f32> {
+        let c = &self.c;
+        let before = self.cache.len();
+        let mut input = Vec::with_capacity((before + reach) * c.d);
+        input.extend_from_slice(&self.cache.embeds);
+        input.extend_from_slice(&self.cache.fifo);
+        input.extend_from_slice(&self.steps[..reach * c.d]);
+        let n = input.len() / c.d;
+        let keys = n - (reach - real.min(reach));
+        let logits = model.head(&model.encode(&input, keys));
+        self.cache.update(&model.silence, &input, &pool(&logits, c, keys), chunk);
+        self.steps.drain(..chunk * c.d);
+        self.scored += chunk;
+        let out: Vec<f32> = logits[before * c.stack * c.speakers..(before + chunk) * c.stack * c.speakers].iter().map(|&x| sigmoid(x)).collect();
+        self.given += out.len() / c.speakers;
+        out
     }
 }
 
@@ -744,6 +879,8 @@ mod tests {
             right: 0,
             fifo: 0,
             update: 0,
+            stream_fifo: 0,
+            stream_update: 0,
             cache: 6,
             silence: 1,
             threshold: 0.25,

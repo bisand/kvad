@@ -35,6 +35,13 @@
 //! - **`kvad` on the delta and the partial**: `heard`, how many seconds of
 //!   audio the update had heard, and `lag`, how far the audio received is
 //!   ahead of that as it is sent: how far behind the voice the text is.
+//! - **Speakers**, with `session: {kvad: {speakers: true}}`:
+//!   `kvad.transcription.speaker`, `{item_id, speaker, text, start, end}`, a
+//!   run of settled text one speaker said, named `A`, `B`, … by who was
+//!   heard first. Nemotron-3-Diarization hears each update's audio on the
+//!   CPU while Whisper decodes it, and a word is labelled once the half
+//!   second after it is heard; the runs' text, joined, is the deltas again.
+//!   See `docs/live-speakers.md`.
 //! - **The rate is 16 kHz** unless the session says otherwise. That is
 //!   what Whisper hears, so nothing is resampled; OpenAI's is 24 kHz, which
 //!   their clients name. Any other rate from 8 to 48 kHz is resampled here,
@@ -94,6 +101,8 @@ use axum::routing::get;
 use axum::Router;
 use base64::Engine as _;
 use kvad::speech::mel::SAMPLE_RATE;
+use kvad::speech::nemotron::Nemotron;
+use kvad::speech::speakers::Labels;
 use kvad::speech::{Live, Request, Update};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -192,6 +201,10 @@ impl Rate {
 
 type Pending = Pin<Box<dyn Future<Output = Listened> + Send>>;
 
+/// An update under way: Whisper's, and the speakers' stream hearing the
+/// same audio beside it, which comes back with it.
+type Turn = Pin<Box<dyn Future<Output = (Listened, Option<Box<Labels>>)> + Send>>;
+
 /// What a session is set up to do, as `session.update` says it.
 #[derive(Debug, Clone, PartialEq)]
 struct Setup {
@@ -199,6 +212,9 @@ struct Setup {
     request: Request,
     /// The audio's sample rate.
     rate: usize,
+    /// Kvad's `kvad: {speakers: true}`: label the settled text with who
+    /// said it, as `kvad.transcription.speaker` events.
+    speakers: bool,
 }
 
 impl Setup {
@@ -234,6 +250,10 @@ impl Setup {
         }
         if let Some(p) = t["prompt"].as_str() {
             next.request.prompt = Some(p.to_string());
+        }
+        if let Some(on) = s["kvad"]["speakers"].as_bool() {
+            // A word is labelled by its time, so the words are timed.
+            (next.speakers, next.request.words) = (on, on);
         }
         *self = next;
         Ok(())
@@ -488,7 +508,10 @@ struct Session {
     /// Whether any audio has come: the session can no longer be changed.
     begun: bool,
     /// The update under way, and whether it is a commit's.
-    pending: Option<(Pending, bool)>,
+    pending: Option<(Turn, bool)>,
+    /// With `kvad.speakers`: Nemotron, and the session's labels, between
+    /// updates; with the update during one.
+    speakers: Option<(Arc<Nemotron>, Option<Box<Labels>>)>,
     /// A commit asked for while an update was under way.
     commit: bool,
     item: u64,
@@ -507,7 +530,7 @@ impl Session {
             id: format!("sess_{}", &crate::secret::token()[..32]),
             ears,
             cadence: CADENCE,
-            setup: Setup { model, request: Request::default(), rate: SAMPLE_RATE },
+            setup: Setup { model, request: Request::default(), rate: SAMPLE_RATE, speakers: false },
             rate: Rate::new(SAMPLE_RATE),
             live: None,
             audio: Vec::new(),
@@ -516,6 +539,7 @@ impl Session {
             next: 0,
             begun: false,
             pending: None,
+            speakers: None,
             commit: false,
             item: 1,
             events: 0,
@@ -723,19 +747,47 @@ impl Session {
         if let Err(why) = self.ears.find(self.setup.model.as_deref()).await {
             return Err(self.error("model_not_available", why));
         }
+        if self.setup.speakers && self.speakers.is_none() {
+            match crate::api::blocking_or(crate::speech::diarizer).await {
+                Ok(model) => self.speakers = Some((model.clone(), Some(Box::new(Labels::new(&model))))),
+                Err(crate::api::Fail(_, why, _)) => return Err(self.error("model_not_available", why)),
+            }
+        }
         let audio: Vec<f32> = self.audio.drain(..self.audio.len().min(MOST_AT_ONCE)).collect();
         // A commit finishes the item once the audio before it is all heard.
         let finish = self.commit && self.audio.is_empty();
         self.commit &= !finish;
-        let pending = self.ears.listen(self.live.take(), self.setup.request.clone(), audio, finish);
+        // Nemotron hears the same audio on the CPU while Whisper decodes.
+        let hearing = self.speakers.as_mut().and_then(|(model, labels)| {
+            let (model, mut labels, audio) = (model.clone(), labels.take()?, audio.clone());
+            Some(tokio::task::spawn_blocking(move || {
+                labels.hear(&model, &audio);
+                labels
+            }))
+        });
+        let listen = self.ears.listen(self.live.take(), self.setup.request.clone(), audio, finish);
+        let pending: Turn = Box::pin(async move {
+            let listened = listen.await;
+            let labels = match hearing {
+                Some(h) => h.await.ok(),
+                None => None,
+            };
+            (listened, labels)
+        });
         self.pending = Some((pending, finish));
         Ok(())
     }
 
     /// What an update said, as events, and whether the session must end.
     /// The settled ones are logged, for a reconnect.
-    fn listened(&mut self, listened: Listened, finished: bool) -> (Vec<Message>, bool) {
+    fn listened(&mut self, (listened, labels): (Listened, Option<Box<Labels>>), finished: bool) -> (Vec<Message>, bool) {
         let mut out = Vec::new();
+        match (&mut self.speakers, labels) {
+            (Some((_, slot)), Some(labels)) => *slot = Some(labels),
+            // The stream failed: the session goes on without speakers.
+            (speakers, None) => *speakers = None,
+            _ => {}
+        }
         let (live, u): (Box<Live>, Update) = match listened {
             Listened::Heard(live, u) => (live, u),
             Listened::Refused(why) => return (vec![self.error("invalid_request", why)], true),
@@ -753,6 +805,23 @@ impl Session {
                 "conversation.item.input_audio_transcription.delta",
                 json!({ "item_id": item, "content_index": 0, "delta": u.settled, "kvad": kvad }),
             ));
+        }
+        if let Some((_, Some(labels))) = &mut self.speakers {
+            labels.settled(u.words);
+            // A run of words a speaker said, as one event.
+            let mut runs: Vec<(String, String, f32, f32)> = Vec::new();
+            for (who, w) in labels.labelled(finished) {
+                match runs.last_mut() {
+                    Some((p, text, _, end)) if *p == who => {
+                        text.push_str(&w.word);
+                        *end = w.end;
+                    }
+                    _ => runs.push((who, w.word, w.start, w.end)),
+                }
+            }
+            for (speaker, text, start, end) in runs {
+                out.push(self.event("kvad.transcription.speaker", json!({ "item_id": item, "speaker": speaker, "text": text, "start": start, "end": end, "kvad": { "offset": offset } })));
+            }
         }
         if !finished {
             self.log.extend(out.iter().map(|m| (offset, m.clone())));
@@ -782,7 +851,7 @@ mod tests {
     }
 
     fn setup() -> Setup {
-        Setup { model: None, request: Request::default(), rate: SAMPLE_RATE }
+        Setup { model: None, request: Request::default(), rate: SAMPLE_RATE, speakers: false }
     }
 
     /// OpenAI's session, and its beta's, set the same things.

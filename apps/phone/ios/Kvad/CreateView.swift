@@ -90,7 +90,11 @@ private struct Painting: View {
                 .frame(maxWidth: .infinity)
             ProgressView(value: Double(model.paintStep), total: Double(max(model.paintTotal, 1)))
             HStack {
-                Text(model.paintTotal == 0 ? "Waiting for the Mac…" : "Step \(model.paintStep) of \(model.paintTotal)")
+                // After the last step the Mac still decodes the picture: 13 s
+                // for sdxl-turbo at 832x1216, where its one step takes 2.
+                Text(model.paintTotal == 0 ? "Waiting for the Mac…"
+                    : model.paintStep >= model.paintTotal ? "Finishing…"
+                    : "Step \(model.paintStep) of \(model.paintTotal)")
                 Spacer()
                 Text(model.imageModelName)
             }

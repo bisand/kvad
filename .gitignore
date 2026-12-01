@@ -15,3 +15,6 @@ target-*/
 
 # Python bytecode, from running the fixture scripts.
 __pycache__/
+
+# Finder litter.
+.DS_Store

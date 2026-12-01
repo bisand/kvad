@@ -3,6 +3,7 @@
 // conversations are kept on this phone, and listed from the top left.
 
 import SwiftUI
+import UIKit
 
 struct ChatView: View {
     @Environment(AppModel.self) private var model
@@ -115,7 +116,8 @@ struct BubbleView: View {
 }
 
 /// A reply's markdown: SwiftUI's parser does the inline marks (bold, italic,
-/// code, links); headings, lists, quotes and code fences are taken by line.
+/// code, links, strikethrough); headings, lists, quotes, rules, tables and
+/// code fences are taken by line.
 struct MarkdownText: View {
     let source: String
 
@@ -124,10 +126,24 @@ struct MarkdownText: View {
             ForEach(Array(Self.blocks(source).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .code(let lang, let code):
+                    CodeBlock(lang: lang, code: code)
+                case .table(let align, let rows):
                     ScrollView(.horizontal, showsIndicators: false) {
-                        Text(Highlight.attributed(code, lang: lang)).font(.system(.callout, design: .monospaced)).padding(10)
+                        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                            ForEach(Array(rows.enumerated()), id: \.offset) { n, row in
+                                GridRow {
+                                    ForEach(Array(row.enumerated()), id: \.offset) { k, cell in
+                                        Text(Self.inline(cell)).fontWeight(n == 0 ? .semibold : nil)
+                                            .gridColumnAlignment(k < align.count ? align[k] : .leading)
+                                    }
+                                }
+                                if n == 0 { Divider() }
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                case .rule:
+                    Divider().padding(.vertical, 4)
                 case .heading(let level, let text):
                     Text(Self.inline(text)).font(level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
                 case .item(let marker, let text):
@@ -146,7 +162,18 @@ struct MarkdownText: View {
         }
     }
 
-    enum Block { case code(String, String), heading(Int, String), item(String, String), quote(String), paragraph(String) }
+    enum Block {
+        case code(String, String), heading(Int, String), item(String, String), quote(String), paragraph(String)
+        case table([HorizontalAlignment], [[String]]), rule
+    }
+
+    /// `| a | b |` into its cells, outer pipes dropped.
+    static func cells(_ t: String) -> [String] {
+        var t = Substring(t)
+        if t.hasPrefix("|") { t = t.dropFirst() }
+        if t.hasSuffix("|") { t = t.dropLast() }
+        return t.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+    }
 
     static func inline(_ s: String) -> AttributedString {
         (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
@@ -158,7 +185,11 @@ struct MarkdownText: View {
         var code: [String]? = nil  // non-nil inside a fence; an unclosed one (still streaming) shows as code
         var lang = ""
         func flush() { if !para.isEmpty { out.append(.paragraph(para.joined(separator: "\n"))); para = [] } }
-        for line in s.components(separatedBy: "\n") {
+        let lines = s.components(separatedBy: "\n")
+        var n = 0
+        while n < lines.count {
+            let line = lines[n]
+            n += 1
             let t = line.trimmingCharacters(in: .whitespaces)
             if code != nil {
                 if t.hasPrefix("```") { out.append(.code(lang, code!.joined(separator: "\n"))); code = nil } else { code!.append(line) }
@@ -170,9 +201,31 @@ struct MarkdownText: View {
                 flush(); out.append(.heading(t.distance(from: t.startIndex, to: h), String(t[h...]).trimmingCharacters(in: .whitespaces))); continue
             }
             if t.hasPrefix("> ") { flush(); out.append(.quote(String(t.dropFirst(2)))); continue }
+            // A table is a | row, then a |---|:-:| row, then | rows; without the second it is text.
+            if t.hasPrefix("|"), n < lines.count {
+                let sep = lines[n].trimmingCharacters(in: .whitespaces)
+                if sep.hasPrefix("|"), sep.contains("-"), sep.allSatisfy({ "|-: ".contains($0) }) {
+                    flush()
+                    let align: [HorizontalAlignment] = cells(sep).map {
+                        $0.hasPrefix(":") && $0.hasSuffix(":") ? .center : $0.hasSuffix(":") ? .trailing : .leading
+                    }
+                    var rows = [cells(t)]
+                    n += 1
+                    while n < lines.count, lines[n].trimmingCharacters(in: .whitespaces).hasPrefix("|") {
+                        rows.append(cells(lines[n].trimmingCharacters(in: .whitespaces))); n += 1
+                    }
+                    out.append(.table(align, rows)); continue
+                }
+            }
+            if t.count >= 3, let f = t.first, "-*_".contains(f), t.allSatisfy({ $0 == f || $0 == " " }) {
+                flush(); out.append(.rule); continue
+            }
             let indent = String(repeating: "  ", count: (line.count - line.drop(while: { $0 == " " }).count) / 2)
             if t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("+ ") {
-                flush(); out.append(.item(indent + "•", String(t.dropFirst(2)))); continue
+                var text = String(t.dropFirst(2)), marker = "•"
+                if text.hasPrefix("[ ] ") { marker = "☐"; text.removeFirst(4) }
+                else if text.hasPrefix("[x] ") || text.hasPrefix("[X] ") { marker = "☑"; text.removeFirst(4) }
+                flush(); out.append(.item(indent + marker, text)); continue
             }
             if let dot = t.firstIndex(where: { !$0.isNumber }), dot > t.startIndex,
                t[dot] == "." || t[dot] == ")", t[t.index(after: dot)...].hasPrefix(" ") {
@@ -183,6 +236,36 @@ struct MarkdownText: View {
         if let code { out.append(.code(lang, code.joined(separator: "\n"))) }
         flush()
         return out
+    }
+}
+
+/// A fenced block: its language and a Copy button above, the code coloured
+/// and scrolling sideways below.
+struct CodeBlock: View {
+    let lang: String
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(lang.split(separator: " ").first.map { $0.lowercased() } ?? "text")
+                Spacer()
+                Button(copied ? "Copied" : "Copy") {
+                    UIPasteboard.general.string = code
+                    copied = true
+                    Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(Highlight.attributed(code, lang: lang)).font(.system(.callout, design: .monospaced)).padding(10)
+            }
+        }
+        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 

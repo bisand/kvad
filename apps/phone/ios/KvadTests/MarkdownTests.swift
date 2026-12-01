@@ -4,6 +4,21 @@ import XCTest
 @testable import Kvad
 
 final class MarkdownTests: XCTestCase {
+    func testTablesRulesTasks() {
+        let blocks = MarkdownText.blocks("| a | b | c |\n|---|:-:|--:|\n| 1 | **2** | 3 |\nafter\n---\n- [ ] todo\n- [x] done\n| not | a table |")
+        var shown: [String] = []
+        for b in blocks {
+            switch b {
+            case .table(let a, let rows): shown.append("table \(a.map { $0 == .center ? "c" : $0 == .trailing ? "r" : "l" }.joined()) \(rows)")
+            case .rule: shown.append("rule")
+            case .item(let m, let t): shown.append("[\(m)] \(t)")
+            case .paragraph(let t): shown.append("p \(t)")
+            default: shown.append("?")
+            }
+        }
+        XCTAssertEqual(shown, ["table lcr [[\"a\", \"b\", \"c\"], [\"1\", \"**2**\", \"3\"]]", "p after", "rule", "[☐] todo", "[☑] done", "p | not | a table |"])
+    }
+
     func testBlocks() {
         let blocks = MarkdownText.blocks("### **Fun Facts**\n- **one**: a\n  * two\n3. three\n> said\n\npara\nline\n```swift\nlet x = 1\n```\n```\nopen")
         let shown = blocks.map { b -> String in
@@ -13,6 +28,8 @@ final class MarkdownTests: XCTestCase {
             case .quote(let t): return "> \(t)"
             case .paragraph(let t): return "p \(t)"
             case .code(let l, let c): return "code[\(l)] \(c)"
+            case .table(let a, let rows): return "table \(a.map { $0 == .center ? "c" : $0 == .trailing ? "r" : "l" }.joined()) \(rows)"
+            case .rule: return "rule"
             }
         }
         XCTAssertEqual(shown, ["h3 **Fun Facts**", "[•] **one**: a", "[  •] two", "[3.] three", "> said", "p para\nline", "code[swift] let x = 1", "code[] open"])

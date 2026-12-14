@@ -124,13 +124,13 @@ pub static NEXT: Architecture = Architecture {
     load: whole,
 };
 
-/// Qwen3.8-Flash-Next: the same again, on four residual streams, with
-/// hashed n-gram embeddings and a block selection in front of attention.
-/// See [`Streams`], [`Ple`] and [`Indexer`].
+/// Qwen4, and Qwen3.8-Flash-Next which previewed it: the same again, on four
+/// residual streams, with hashed n-gram embeddings and a block selection in
+/// front of attention. See [`Streams`], [`Ple`] and [`Indexer`].
 pub static EXP: Architecture = Architecture {
     id: "qwen4_exp",
-    model_types: &["qwen4_exp"],
-    about: "Qwen3.8-Flash-Next: the Next hybrid on four residual streams, n-gram embeddings, top-k attention",
+    model_types: &["qwen4_exp", "qwen4_moe", "qwen4"],
+    about: "Qwen4 and Qwen3.8-Flash-Next: the Next hybrid on four residual streams, n-gram embeddings, top-k attention",
     configure,
     splits: false,
     load: whole,
@@ -874,7 +874,8 @@ impl Indexer {
             })
             .collect();
         // Best first; a tie goes to the earlier block, which is a choice the
-        // reference leaves to `topk` and random weights never reach.
+        // reference leaves to `topk`. Ties do happen: the ReLU makes a block
+        // no head likes score exactly 0.
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut chosen: Vec<usize> = scored[..keep].iter().flat_map(|&(_, b)| b * ratio..(b + 1) * ratio).collect();
         chosen.extend(blocks * ratio..n);

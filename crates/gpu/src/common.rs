@@ -327,23 +327,30 @@ impl<'v> Loader<'v> {
         Ok(Proj::Quant(QMatMul::from_qtensor(self.quantized(vb, name, out, inp, stored)?)?))
     }
 
-    /// A projection from a matrix already in hand, `[out, in]` on the host.
+    /// Expert `x`'s projection out of a packed stack of them, such as
+    /// Qwen3.8-Flash-Next's `experts.gate_up_proj`.
     ///
-    /// For a slice of a packed stack of experts — Qwen3.8-Flash-Next's
-    /// `experts.gate_up_proj` — which has no name of its own to look up or
-    /// file in the cache under, so it is quantised on every load.
-    pub(crate) fn proj_of(&self, w: &Tensor) -> Res<Proj> {
-        let (out, inp) = w.dims2()?;
+    /// The slice has no name in the checkpoint, so the cache files it under
+    /// the stack's with the expert's number after it. The stack itself is
+    /// read only on a miss: Qwen4-35B-A3B's are 60 GB in bf16, and reading
+    /// and quantising them again took 160 s on every load.
+    pub(crate) fn proj_of(&self, stack: &Stack<'_, '_>, x: usize) -> Res<Proj> {
+        let shape @ (out, inp) = (stack.shape.1, stack.shape.2);
         let Some(gd) = self.quant else {
-            return Ok(Proj::Dense(w.t()?.contiguous()?.to_device(&self.device)?));
+            return Ok(Proj::Dense(stack.expert(x)?.t()?.contiguous()?.to_device(&self.device)?));
         };
+        let name = format!("{}.{x}", stack.vb.full(stack.name));
+        if let Some(q) = self.vault.get(&name, shape, &self.device) {
+            return Ok(Proj::Quant(QMatMul::from_qtensor(q)?));
+        }
         // `force_contiguous`, not `contiguous`: one expert's slice of the
         // stack is already contiguous, at an offset, and `contiguous` hands
         // it back as it is. `QTensor::quantize` reads the storage from its
         // start and ignores the offset, so every expert came out as expert
         // 0: 76% off transformers in q8 on the fixture, against 10% with
         // this.
-        let cpu = QTensor::quantize(&w.to_dtype(DType::F32)?.force_contiguous()?, gd)?;
+        let cpu = QTensor::quantize(&stack.expert(x)?.to_dtype(DType::F32)?.force_contiguous()?, gd)?;
+        self.vault.put(&name, shape, &cpu.data()?);
         let q = match self.device.is_cpu() {
             true => cpu,
             false => QTensor::new(QStorage::from_data(cpu.data()?, &self.device, gd)?, (out, inp))?,
@@ -486,6 +493,31 @@ impl<'v> Loader<'v> {
         let cpu = QTensor::quantize(&w, gd)?;
         self.vault.put(&vb.full(name), (out, inp), &cpu.data()?);
         Ok(cpu)
+    }
+}
+
+/// Every expert of a layer in one tensor, `[experts, out, in]`, read from the
+/// checkpoint the first time one is asked for.
+pub(crate) struct Stack<'r, 'a> {
+    vb: &'r Reader<'a>,
+    name: &'static str,
+    shape: (usize, usize, usize),
+    held: std::cell::OnceCell<Tensor>,
+}
+
+impl<'r, 'a> Stack<'r, 'a> {
+    /// `None` when the checkpoint has no such tensor: one matrix per expert.
+    pub(crate) fn find(vb: &'r Reader<'a>, name: &'static str, shape: (usize, usize, usize)) -> Option<Self> {
+        // Recorded here, as a load served from the cache never reads it.
+        vb.record(name);
+        vb.vb.contains_tensor(name).then(|| Stack { vb, name, shape, held: Default::default() })
+    }
+
+    fn expert(&self, x: usize) -> Res<Tensor> {
+        if self.held.get().is_none() {
+            let _ = self.held.set(self.vb.get(self.shape, self.name)?);
+        }
+        Ok(self.held.get().expect("just set").get(x)?)
     }
 }
 

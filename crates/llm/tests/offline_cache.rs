@@ -197,6 +197,19 @@ fn a_single_file_model_in_the_cache_loads_without_the_hub() {
     loads_offline(&repo);
 }
 
+/// Qwen4 keeps its `tokenizer.json` a directory down.
+#[test]
+fn a_tokenizer_under_tokenizer_compat_is_found_without_the_hub() {
+    let _alone = alone();
+    let repo = cache_as("compat", Layout { split: true, markers: true, without_tokenizer: true });
+    let root = hub_cache().join("models--kvad-test--compat");
+    let snapshot = root.join("snapshots").join(REVISION);
+    std::fs::create_dir_all(snapshot.join(weights::COMPAT)).unwrap();
+    std::fs::copy(trained().join("tokenizer.json"), snapshot.join(weights::COMPAT).join("tokenizer.json")).unwrap();
+    std::fs::write(root.join(".no_exist").join(REVISION).join("tokenizer.json"), "").unwrap();
+    loads_offline(&repo);
+}
+
 /// A cache written by something that leaves no `.no_exist` markers still
 /// says the checkpoint is split, by holding every shard its index names.
 #[test]

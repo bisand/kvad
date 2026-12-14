@@ -154,7 +154,42 @@ pub struct ChatTemplate {
     eos: Option<String>,
 }
 
-/// Python's string methods, for templates written against Python's Jinja2.
+/// `tojson` as transformers defines it: `json.dumps(x, ensure_ascii=False)`.
+///
+/// minijinja's own writes `{"a":1}` where Python writes `{"a": 1}`, and spells
+/// `<`, `>`, `&` and `'` as `\u003c` and the like so the text is safe inside
+/// HTML. Neither is what a model was trained on: an apostrophe in a tool's
+/// description reached it as `\u0027`.
+fn tojson(value: Value, options: minijinja::value::Kwargs) -> Result<String, minijinja::Error> {
+    use serde::Serialize;
+    struct Python;
+    impl serde_json::ser::Formatter for Python {
+        fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            w.write_all(b": ")
+        }
+    }
+    let mut out = Vec::new();
+    let written = match options.get::<Option<usize>>("indent")? {
+        None => value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, Python)),
+        Some(n) => {
+            let indent = " ".repeat(n);
+            let pretty = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+            value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, pretty))
+        }
+    };
+    let bad = |e: String| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e);
+    written.map_err(|e| bad(e.to_string()))?;
+    String::from_utf8(out).map_err(|e| bad(e.to_string()))
+}
+
+/// Python's string methods, and a dict's `get`, for templates written against
+/// Python's Jinja2.
 ///
 /// HuggingFace's chat templates are rendered by Jinja2 inside CPython, where a
 /// string carries every method `str` has. `minijinja` implements Jinja's
@@ -170,13 +205,22 @@ pub struct ChatTemplate {
 /// `minijinja-contrib` ships a fuller version of this; it is one small
 /// function against a dependency, and this way the list says what these models
 /// actually need.
-fn python_string_methods(
+fn python_methods(
     _state: &minijinja::State,
     value: &Value,
     method: &str,
     args: &[Value],
 ) -> Result<Value, minijinja::Error> {
     let unknown = || minijinja::Error::from(minijinja::ErrorKind::UnknownMethod);
+    // `message.get('role')`, which Qwen4's template writes throughout: the
+    // default where the key is missing, and Python's is `None`.
+    if let (minijinja::value::ValueKind::Map, "get", Some(key)) = (value.kind(), method, args.first()) {
+        let found = value.get_item(key)?;
+        return Ok(match found.is_undefined() {
+            true => args.get(1).cloned().unwrap_or(Value::from(())),
+            false => found,
+        });
+    }
     let Some(text) = value.as_str() else { return Err(unknown()) };
     let arg = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or("");
 
@@ -274,10 +318,14 @@ fn without_generation_tags(template: &str) -> String {
 impl ChatTemplate {
     /// Read the template out of a `tokenizer_config.json`, if it has one, or
     /// out of the `chat_template.jinja` beside it, which is where newer repos
-    /// keep it (Mistral 3's have only that).
+    /// keep it (Mistral 3's have only that), or out of `tokenizer-compat/`,
+    /// which is where Qwen4 does: see [`COMPAT`](crate::weights::COMPAT).
     pub fn from_tokenizer_config(path: &Path) -> Res<Option<Self>> {
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-        let beside = || std::fs::read_to_string(path.with_file_name("chat_template.jinja")).ok();
+        let read = |name: String| std::fs::read_to_string(path.with_file_name(name)).ok();
+        let beside = || {
+            read("chat_template.jinja".into()).or_else(|| read(format!("{}chat_template.jinja", crate::weights::COMPAT)))
+        };
 
         // The field is usually a string. Some models ship several named
         // templates as a list, in which case "default" is the one we want.
@@ -312,7 +360,8 @@ impl ChatTemplate {
             // plausible one rather than a crash. Wire up a clock if you care.
             "2026-01-01".to_string()
         });
-        env.set_unknown_method_callback(python_string_methods);
+        env.set_unknown_method_callback(python_methods);
+        env.add_filter("tojson", tojson);
         let template = without_generation_tags(&template);
         let source = template.clone();
         env.add_template_owned("chat", template)?;
@@ -382,7 +431,7 @@ impl ChatTemplate {
 // ---------------------------------------------------------------------------
 
 /// The tags a reasoning model wraps its working in.
-const OPEN: &str = "<think>";
+pub(crate) const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
 
 /// Where a reply is, between those tags.
@@ -529,13 +578,18 @@ fn partial(s: &str, tag: &str) -> usize {
 /// The tags a model wraps a call in.
 ///
 /// Hermes' format, which Qwen adopted and most open models followed: the call
-/// is a JSON object between these, `{"name": …, "arguments": {…}}`. It is not
+/// is a JSON object between these, `{"name": …, "arguments": {…}}`. Qwen's own
+/// newer models (Qwen3-Coder-Next, Qwen3.5 and on) keep the tags and write
+/// `<function=…>` between them instead; see [`parse_functions`]. Neither is
 /// universal — Llama 3.1 emits a bare object, DeepSeek has markers of its own
-/// — and this parses the one its templates ask for. A model whose template
+/// — and this parses the two its templates ask for. A model whose template
 /// documents a different format will not be understood, which is a gap worth
 /// naming rather than papering over with four half-tested parsers.
 const CALL_OPEN: &str = "<tool_call>";
 const CALL_CLOSE: &str = "</tool_call>";
+
+/// What a reply is taken apart by, and so must still hold once decoded.
+pub(crate) const MARKERS: [&str; 4] = [OPEN, CLOSE, CALL_OPEN, CALL_CLOSE];
 
 /// Pulling tool calls out of a reply as it streams.
 ///
@@ -559,20 +613,17 @@ const CALL_CLOSE: &str = "</tool_call>";
 /// before it closed, both come back out as content, tags and all. A client
 /// then sees what the model wrote and can say so, which is worth more than a
 /// reply that silently lost a paragraph.
+#[derive(Default)]
 pub struct ToolCalls {
     held: String,
     inside: bool,
-}
-
-impl Default for ToolCalls {
-    fn default() -> Self {
-        ToolCalls::new()
-    }
+    /// What was offered, for the types of the arguments: see [`typed`].
+    tools: Vec<serde_json::Value>,
 }
 
 impl ToolCalls {
-    pub fn new() -> ToolCalls {
-        ToolCalls { held: String::new(), inside: false }
+    pub fn new(tools: Vec<serde_json::Value>) -> ToolCalls {
+        ToolCalls { tools, ..ToolCalls::default() }
     }
 
     /// Feed a piece of the reply. Returns what of it is content, and any
@@ -608,7 +659,7 @@ impl ToolCalls {
                     // other, and a model writing about the format writes
                     // exactly that.
                     if let Some(open) = self.held[..at].find(CALL_OPEN) {
-                        if let Some(found) = parse_calls(&self.held[..open]) {
+                        if let Some(found) = parse_calls(&self.held[..open], &self.tools) {
                             calls.extend(found);
                             self.held = self.held[open + CALL_OPEN.len()..].to_string();
                             continue;
@@ -617,7 +668,7 @@ impl ToolCalls {
                     let body = self.held[..at].to_string();
                     self.held = self.held[at + CALL_CLOSE.len()..].to_string();
                     self.inside = false;
-                    match parse_calls(&body) {
+                    match parse_calls(&body, &self.tools) {
                         Some(found) => calls.extend(found),
                         None => content.push_str(&format!("{CALL_OPEN}{body}{CALL_CLOSE}")),
                     }
@@ -642,7 +693,7 @@ impl ToolCalls {
         let mut calls = Vec::new();
         let mut rest = rest.as_str();
         while let Some(open) = rest.find(CALL_OPEN) {
-            match parse_calls(&rest[..open]) {
+            match parse_calls(&rest[..open], &self.tools) {
                 Some(found) => {
                     calls.extend(found);
                     rest = &rest[open + CALL_OPEN.len()..];
@@ -653,7 +704,7 @@ impl ToolCalls {
         // A call the budget cut off. Occasionally the model wrote the whole
         // object and only the closing tag is missing, which is a call; more
         // often it is a fragment, which is text.
-        match parse_calls(rest) {
+        match parse_calls(rest, &self.tools) {
             Some(found) => {
                 calls.extend(found);
                 (String::new(), calls)
@@ -682,13 +733,99 @@ impl ToolCalls {
 /// sentence is still text, and so is a block that is a sentence. The caller
 /// hands those back with their tags on, which is what lets a client show what
 /// the model actually wrote.
-fn parse_calls(body: &str) -> Option<Vec<Called>> {
+fn parse_calls(body: &str, tools: &[serde_json::Value]) -> Option<Vec<Called>> {
+    if body.trim_start().starts_with(FUNCTION) {
+        return parse_functions(body, tools);
+    }
     let values = serde_json::Deserializer::from_str(body.trim()).into_iter::<serde_json::Value>();
     let mut calls = Vec::new();
     for value in values {
         calls.push(parse_call(&value.ok()?)?);
     }
     (!calls.is_empty()).then_some(calls)
+}
+
+const FUNCTION: &str = "<function=";
+const PARAMETER: &str = "<parameter=";
+
+/// The calls in a block written the way Qwen3.5, Qwen3-Coder-Next and Qwen4
+/// write them, under the same all-or-nothing rule as [`parse_calls`]:
+///
+/// ```text
+/// <function=read>
+/// <parameter=path>
+/// src/main.rs
+/// </parameter>
+/// </function>
+/// ```
+///
+/// A value is the text between its two newlines, whatever is in it, so a
+/// file's worth of code needs no escaping — which is what the format is for.
+fn parse_functions(body: &str, tools: &[serde_json::Value]) -> Option<Vec<Called>> {
+    let mut calls = Vec::new();
+    let mut rest = body.trim();
+    while !rest.is_empty() {
+        let (name, after) = rest.strip_prefix(FUNCTION)?.split_once('>')?;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let schema = tools
+            .iter()
+            .filter_map(|t| t.get("function"))
+            .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(name))
+            .and_then(|f| f.pointer("/parameters/properties"));
+        let mut arguments = serde_json::Map::new();
+        rest = after.trim_start();
+        while let Some(parameter) = rest.strip_prefix(PARAMETER) {
+            let (key, after) = parameter.split_once(">\n")?;
+            let (value, after) = after.split_once("\n</parameter>")?;
+            arguments.insert(key.to_string(), typed(value, schema.and_then(|s| s.get(key))));
+            rest = after.trim_start();
+        }
+        rest = rest.strip_prefix("</function>")?.trim_start();
+        calls.push(Called { name: name.to_string(), arguments: serde_json::Value::Object(arguments).to_string() });
+    }
+    Some(calls)
+}
+
+/// A parameter's text as the JSON value its schema asks for.
+///
+/// The format does not say which `75001` is: a postcode the tool declared a
+/// string, or a count. The tool's schema does. Text that is not what the
+/// schema asks for stays text, for the tool to refuse in its own words. This
+/// is the rule of the parser Qwen4 ships (`qwen4_detector.py`), but for
+/// `True` and `False`, which Qwen4-35B-A3B writes and that parser leaves text.
+fn typed(text: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value;
+    fn kind(schema: &Value) -> Option<&str> {
+        match schema.get("type") {
+            Some(Value::String(kind)) => Some(kind),
+            Some(Value::Array(kinds)) => kinds.iter().filter_map(|k| k.as_str()).find(|k| *k != "null"),
+            _ => ["anyOf", "oneOf"]
+                .iter()
+                .find_map(|key| schema.get(*key)?.as_array())?
+                .iter()
+                .filter_map(kind)
+                .find(|k| *k != "null"),
+        }
+    }
+    let kind = schema.and_then(kind);
+    let fits = |v: &Value| match kind {
+        Some("string") => false,
+        Some("integer") => v.is_i64() || v.is_u64(),
+        Some("number") => v.is_number(),
+        Some("boolean") => v.is_boolean(),
+        Some("object") => v.is_object(),
+        Some("array") => v.is_array(),
+        _ => true,
+    };
+    let text = match (kind, text) {
+        (Some("boolean"), "True") => "true",
+        (Some("boolean"), "False") => "false",
+        _ => text,
+    };
+    serde_json::from_str(text).ok().filter(fits).unwrap_or_else(|| Value::String(text.to_string()))
 }
 
 /// One object, if it is a call.
@@ -853,13 +990,13 @@ mod tests {
     /// otherwise it is the text the model got as far as writing.
     #[test]
     fn a_call_that_never_closes() {
-        let mut parser = ToolCalls::new();
+        let mut parser = ToolCalls::default();
         let (content, calls) = parser.feed("<tool_call>{\"name\": \"ls\", \"arguments\": {}}");
         assert!(content.is_empty() && calls.is_empty(), "a call was sent before it closed");
         assert!(parser.unfinished());
         assert_eq!(parser.finish().1, vec![Called { name: "ls".into(), arguments: "{}".into() }]);
 
-        let mut cut = ToolCalls::new();
+        let mut cut = ToolCalls::default();
         cut.feed("<tool_call>{\"name\": \"l");
         assert_eq!(cut.finish(), ("<tool_call>{\"name\": \"l".to_string(), Vec::new()));
     }
@@ -926,7 +1063,7 @@ mod tests {
             if !reply.is_char_boundary(at) {
                 continue;
             }
-            let mut parser = ToolCalls::new();
+            let mut parser = ToolCalls::default();
             let (c1, mut calls) = parser.feed(&reply[..at]);
             let (c2, more) = parser.feed(&reply[at..]);
             let (c3, last) = parser.finish();
@@ -992,7 +1129,7 @@ mod tests {
         // `description` before `name`. Same schema, and not the same text.
         assert!(
             with.contains(
-                r#"{"type":"function","function":{"name":"read","description":"Read a file""#
+                r#"{"type": "function", "function": {"name": "read", "description": "Read a file""#
             ),
             "the schema's keys were reordered: {with}"
         );
@@ -1000,7 +1137,7 @@ mod tests {
         // the filter has to be handed the object, because `tojson` of the
         // *text* is a quoted escaped string and the model copies whatever
         // shape it is shown. See `impl Serialize for Called`.
-        assert!(with.contains(r#"CALL read{"path":"main.rs"}"#), "{with}");
+        assert!(with.contains(r#"CALL read{"path": "main.rs"}"#), "{with}");
         assert!(!with.contains(r#"\""#), "the arguments were double-encoded: {with}");
         assert!(with.contains("tool: fn main() {} (for call_1)"), "{with}");
         assert!(with.ends_with("assistant:"), "{with}");
@@ -1030,8 +1167,95 @@ mod tests {
         assert_eq!(plain, "hello");
     }
 
+    /// Qwen4's own template, kept where its repo keeps it, against the text
+    /// transformers renders from it: `scripts/qwen4-chat-fixtures.py`.
+    #[test]
+    fn qwen4s_template_renders_what_transformers_renders() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/qwen4");
+        let dir = std::env::temp_dir().join(format!("kvad-qwen4tmpl-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(crate::weights::COMPAT)).unwrap();
+        // The root's config has no template and says nothing of where one is.
+        let path = dir.join("tokenizer_config.json");
+        std::fs::write(&path, r#"{ "eos_token": "<|im_end|>" }"#).unwrap();
+        std::fs::copy(fixtures.join("chat_template.jinja"), dir.join(crate::weights::COMPAT).join("chat_template.jinja")).unwrap();
+        let chat = ChatTemplate::from_tokenizer_config(&path).unwrap().expect("no template read");
+        std::fs::remove_dir_all(&dir).ok();
+
+        let cases = std::fs::read_to_string(fixtures.join("prompts.json")).unwrap();
+        for case in serde_json::from_str::<Vec<serde_json::Value>>(&cases).unwrap() {
+            let text = |m: &serde_json::Value, key: &str| m[key].as_str().map(str::to_string);
+            let messages: Vec<Message> = case["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| Message {
+                    role: text(m, "role").unwrap(),
+                    content: text(m, "content").unwrap(),
+                    tool_call_id: text(m, "tool_call_id"),
+                    name: None,
+                    tool_calls: m["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|c| {
+                            let f = &c["function"];
+                            ToolCall::new(
+                                text(c, "id").unwrap(),
+                                Called { name: text(f, "name").unwrap(), arguments: f["arguments"].to_string() },
+                            )
+                        })
+                        .collect(),
+                })
+                .collect();
+            let prompt = chat.render(&messages, case["tools"].as_array().unwrap(), true).unwrap();
+            assert_eq!(prompt, case["prompt"].as_str().unwrap());
+        }
+    }
+
+    /// The `<function=…>` spelling, with each argument the type its schema
+    /// says: the text alone does not tell a postcode from a count.
+    #[test]
+    fn calls_written_as_functions_are_typed_by_their_schema() {
+        let tools = vec![serde_json::json!({ "type": "function", "function": { "name": "edit", "parameters": {
+            "type": "object",
+            "properties": {
+                "postcode": { "type": "string" },
+                "count": { "type": ["null", "integer"] },
+                "ratio": { "anyOf": [{ "type": "null" }, { "type": "number" }] },
+                "lines": { "type": "array" },
+                "dry": { "type": "boolean" },
+            },
+        }}})];
+        let reply = "Sure.<tool_call>\n<function=edit>\n<parameter=postcode>\n75001\n</parameter>\n\
+                     <parameter=count>\n3\n</parameter>\n<parameter=ratio>\nhalf\n</parameter>\n\
+                     <parameter=lines>\n[1, 2]\n</parameter>\n<parameter=dry>\nTrue\n</parameter>\n<parameter=code>\nif a < b {\n\n}\n</parameter>\n\
+                     </function>\n</tool_call><tool_call>\n<function=ls>\n</function>\n</tool_call>";
+        let want = [
+            r#"{"postcode":"75001","count":3,"ratio":"half","lines":[1,2],"dry":true,"code":"if a < b {\n\n}"}"#,
+            "{}",
+        ];
+        // Whole, and a character at a time.
+        for size in [reply.len(), 1] {
+            let mut parser = ToolCalls::new(tools.clone());
+            let (mut content, mut calls) = (String::new(), Vec::new());
+            for piece in reply.as_bytes().chunks(size) {
+                let (text, found) = parser.feed(std::str::from_utf8(piece).unwrap());
+                content.push_str(&text);
+                calls.extend(found);
+            }
+            assert_eq!(parser.finish(), (String::new(), Vec::new()));
+            assert_eq!(content, "Sure.");
+            assert_eq!(calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["edit", "ls"]);
+            assert_eq!(calls.iter().map(|c| c.arguments.as_str()).collect::<Vec<_>>(), want);
+        }
+
+        // Cut off mid-value: text, as any other block that does not parse.
+        let cut = "<tool_call>\n<function=edit>\n<parameter=postcode>\n750";
+        assert_eq!(calls_of(cut), (cut.to_string(), Vec::new()));
+    }
+
     fn calls_of(reply: &str) -> (String, Vec<Called>) {
-        let mut parser = ToolCalls::new();
+        let mut parser = ToolCalls::default();
         let (mut content, mut calls) = parser.feed(reply);
         let (rest, last) = parser.finish();
         content.push_str(&rest);
@@ -1040,7 +1264,7 @@ mod tests {
     }
 
     fn calls_by_char(reply: &str) -> (String, Vec<Called>) {
-        let mut parser = ToolCalls::new();
+        let mut parser = ToolCalls::default();
         let (mut content, mut calls) = (String::new(), Vec::new());
         for c in reply.chars() {
             let (text, found) = parser.feed(&c.to_string());

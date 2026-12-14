@@ -66,7 +66,7 @@ Metal `f32` runs at about two thirds of bf16's rate, for exactly double the
 memory. `bf16` is the default because it is also what the checkpoints ship as.
 
 The GPU backend covers **the Llama family, GPT-2, DeepSeek V2, Qwen3.5/3.8,
-Qwen3-Next and Qwen3.8-Flash-Next** — six of the seven architectures the CPU
+Qwen3-Next and Qwen4 with its preview, Qwen3.8-Flash-Next** — six of the seven architectures the CPU
 engine has. The last keeps its 102 GB n-gram table in the checkpoint and
 gathers the rows on the host, and runs its experts on the host too with
 `KVAD_GPU_EXPERTS=host`. `deepseek_v3`

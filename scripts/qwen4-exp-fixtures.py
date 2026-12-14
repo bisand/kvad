@@ -19,6 +19,10 @@ shards (the loader concatenates them in numeric order, not string order).
 Every weight is drawn again after construction, because the reference zeroes
 the PLE convolution and every norm at init and a zero weight checks nothing.
 
+`--arch qwen4_moe` (Qwen4-35B-A3B) is the same model under its released name,
+and `--arch qwen4` the dense one: a plain MLP and no PLE. Both need a
+transformers with Qwen4 in it (5.26).
+
     /opt/homebrew/bin/python3.14 -m venv /tmp/qwen4-venv
     /tmp/qwen4-venv/bin/pip install torch transformers safetensors
     /tmp/qwen4-venv/bin/python scripts/qwen4-exp-fixtures.py --out /tmp/qwen4-fx
@@ -34,12 +38,14 @@ import os
 
 import torch
 from safetensors.torch import save_file
-from transformers import Qwen4ExpConfig, Qwen4ExpForConditionalGeneration
+import transformers
 
 VOCAB, EOS = 96, 95
+SEED = {"qwen4": 1}
+PREFIX = {"qwen4_exp": "Qwen4Exp", "qwen4_moe": "Qwen4Moe", "qwen4": "Qwen4"}
 
 
-def config():
+def config(arch):
     text = dict(
         vocab_size=VOCAB,
         hidden_size=64,
@@ -90,7 +96,11 @@ def config():
     )
     vision = dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64,
                   patch_size=4, num_position_embeddings=16)
-    return Qwen4ExpConfig(text_config=text, vision_config=vision, tie_word_embeddings=False)
+    if arch == "qwen4":
+        text = {k: v for k, v in text.items() if not any(w in k for w in ("expert", "moe_", "topk", "ple_", "ngram"))}
+        del text["seed"]
+        text["intermediate_size"] = 128
+    return getattr(transformers, PREFIX[arch] + "Config")(text_config=text, vision_config=vision, tie_word_embeddings=False)
 
 
 def pack_experts(path):
@@ -123,10 +133,16 @@ def pack_experts(path):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True)
+    p.add_argument("--arch", choices=PREFIX, default="qwen4_exp")
+    # Block scores pass a ReLU, so two blocks can tie at exactly 0, and which
+    # of them `topk` keeps is then nobody's specification. Dense Qwen4 ties at
+    # position 9 under seed 0.
+    p.add_argument("--seed", type=int, help="default: one with no tie that matters")
     a = p.parse_args()
+    Model = getattr(transformers, PREFIX[a.arch] + "ForConditionalGeneration")
 
-    torch.manual_seed(0)
-    model = Qwen4ExpForConditionalGeneration(config()).eval().float()
+    torch.manual_seed(a.seed if a.seed is not None else SEED.get(a.arch, 0))
+    model = Model(config(a.arch)).eval().float()
     with torch.no_grad():
         for name, t in model.named_parameters():
             if t.dim() == 1:
@@ -138,7 +154,8 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
     model.save_pretrained(a.out, safe_serialization=True)
-    pack_experts(os.path.join(a.out, "model.safetensors"))
+    if a.arch != "qwen4":
+        pack_experts(os.path.join(a.out, "model.safetensors"))
 
     g = torch.Generator().manual_seed(1)
     tokens = torch.randint(0, VOCAB - 1, (24,), generator=g)
@@ -161,7 +178,7 @@ def main():
 
     # The packed file is what transformers reads back: the experts' layout
     # is the published one and not a guess.
-    again = Qwen4ExpForConditionalGeneration.from_pretrained(a.out, dtype=torch.float32).eval()
+    again = Model.from_pretrained(a.out, dtype=torch.float32).eval()
     with torch.inference_mode():
         gap = (again(input_ids=tokens[None], use_cache=False).logits[0] - logits).abs().max().item()
     print(f"reloaded from the packed file, max |diff|: {gap:.2e}")

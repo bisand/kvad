@@ -210,6 +210,13 @@ pub fn trained_name(dir: &Path) -> Option<String> {
     (dir.parent()? == root).then(|| dir.file_name()?.to_str().map(str::to_string))?
 }
 
+/// Where Qwen4's repos keep the tokenizer everybody else reads.
+///
+/// At their root is a tokenizer in Python with the chat format written as
+/// code; `tokenizer.json` and `chat_template.jinja`, the same vocabulary and
+/// the same text, are in here "for compatibility".
+pub const COMPAT: &str = "tokenizer-compat/";
+
 impl ModelFiles {
     /// The files of a model that is already in `dir`.
     pub fn from_dir(dir: &Path) -> Res<Self> {
@@ -240,7 +247,7 @@ impl ModelFiles {
 
         Ok(ModelFiles {
             weights,
-            tokenizer: need("tokenizer.json")?,
+            tokenizer: need("tokenizer.json").or_else(|e| need(&format!("{COMPAT}tokenizer.json")).map_err(|_| e))?,
             config: need("config.json")?,
             tokenizer_config: maybe("tokenizer_config.json"),
             generation_config: maybe("generation_config.json"),
@@ -656,11 +663,11 @@ fn resolve(repo_id: &str, progress: &mut dyn FnMut(&str), watch: &Watcher, ask: 
     // only: a load from the cache asks the Hub for nothing, and a repo
     // without the file would otherwise be asked about it on every load.
     if ask == Ask::Hub {
-        let _ = try_get("chat_template.jinja");
+        let _ = try_get("chat_template.jinja").or_else(|| try_get(&format!("{COMPAT}chat_template.jinja")));
     }
     let files = ModelFiles {
         weights,
-        tokenizer: get("tokenizer.json")?,
+        tokenizer: get("tokenizer.json").or_else(|e| get(&format!("{COMPAT}tokenizer.json")).map_err(|_| e))?,
         config,
         tokenizer_config: try_get("tokenizer_config.json"),
         generation_config: try_get("generation_config.json"),
@@ -1114,6 +1121,9 @@ pub struct Table {
     pub rows: usize,
     pub cols: usize,
     dtype: Dtype,
+    /// What every number is multiplied by: an fp8 table's one `weight_scale`,
+    /// and 1 for any other.
+    scale: f32,
 }
 
 impl Table {
@@ -1136,8 +1146,8 @@ impl Table {
             let map = &ckpt.maps[file];
             let view = ckpt.view(key)?;
             let [r, c] = view.shape() else { return Err(format!("`{name}` is not a matrix").into()) };
-            if !matches!(view.dtype(), Dtype::F32 | Dtype::BF16 | Dtype::F16) {
-                return Err(format!("`{name}` is {:?}; a table here is f32, bf16 or f16", view.dtype()).into());
+            if !matches!(view.dtype(), Dtype::F32 | Dtype::BF16 | Dtype::F16 | Dtype::F8_E4M3) {
+                return Err(format!("`{name}` is {:?}; a table here is f32, bf16, f16 or fp8", view.dtype()).into());
             }
             if shape.is_some_and(|s| s != (*c, view.dtype())) {
                 return Err(format!("`{name}` differs in width or type from the parts before it").into());
@@ -1147,7 +1157,17 @@ impl Table {
             rows += r;
         }
         let (cols, dtype) = shape.expect("at least one part");
-        Ok(Table { ckpt, parts, rows, cols, dtype })
+        // One scale for the whole table and the right way up, where an fp8
+        // matrix has one per block and named `_inv`. Qwen4-35B-A3B-FP8's rows
+        // times it are the bf16 checkpoint's, to fp8's rounding.
+        let scale = match dtype {
+            Dtype::F8_E4M3 => match ckpt.try_get(&format!("{stem}.weight_scale")).as_ref().map(|t| t.data.as_slice()) {
+                Some(&[scale]) => scale,
+                _ => return Err(format!("`{stem}` is fp8 with no single `weight_scale`").into()),
+            },
+            _ => 1.0,
+        };
+        Ok(Table { ckpt, parts, rows, cols, dtype, scale })
     }
 
     /// Row `r`, widened to f32 into `out`.
@@ -1162,7 +1182,9 @@ impl Table {
         let width = self.dtype.bitsize() / 8;
         let from = at + r * self.cols * width;
         let bytes = &self.ckpt.maps[file][from..from + self.cols * width];
-        out.copy_from_slice(&decode(bytes, self.dtype).expect("checked at open"));
+        for (o, v) in out.iter_mut().zip(decode(bytes, self.dtype).expect("checked at open")) {
+            *o = v * self.scale;
+        }
     }
 }
 
@@ -1418,6 +1440,30 @@ mod fp8_tests {
         let ck = Checkpoint::open(&[path]).unwrap();
         let err = ck.get("w.weight").unwrap_err().to_string();
         assert!(err.contains("weight_scale_inv"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Qwen4's fp8 table, in shards under one scale, and refused without it.
+    #[test]
+    fn an_fp8_table_is_multiplied_by_its_one_scale() {
+        let dir = std::env::temp_dir().join(format!("kvad-fp8-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        // 0x38 is 1.0 and 0x40 is 2.0.
+        let shard = |k: usize, byte: u8| (format!("t.shard_{k}.weight"), vec![byte; 4]);
+        let (a, b) = (shard(0, 0x38), shard(1, 0x40));
+        let parts = [(a.0.as_str(), "F8_E4M3", vec![2, 2], a.1), (b.0.as_str(), "F8_E4M3", vec![2, 2], b.1)];
+        write_safetensors(&path, &parts);
+        assert!(Table::open(&[path.clone()], "t").err().unwrap().to_string().contains("weight_scale"));
+
+        let [a, b] = parts;
+        write_safetensors(&path, &[a, b, ("t.weight_scale", "F32", vec![1], 0.25f32.to_le_bytes().to_vec())]);
+        let table = Table::open(&[path], "t").unwrap();
+        let mut row = [0.0; 2];
+        table.row_into(1, &mut row);
+        assert_eq!(row, [0.25; 2]);
+        table.row_into(2, &mut row);
+        assert_eq!(row, [0.5; 2]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

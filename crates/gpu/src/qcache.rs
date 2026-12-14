@@ -655,4 +655,50 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(), 0, "it wrote something");
         std::fs::remove_file(&path).unwrap();
     }
+
+    /// Packed experts are slices with no name in the checkpoint, and are
+    /// cached all the same.
+    ///
+    /// The second load's stacks are zeros, so an answer that matches came
+    /// out of the file, and one expert read as another would not match.
+    #[test]
+    fn packed_experts_come_from_the_cache() {
+        use crate::common::{Loader, Reader};
+        use candle_core::Tensor;
+        let _dir = Dir::new("packed");
+        let (n, e, width) = (4, 32, 32);
+        let config = kvad::model::Json::new(serde_json::json!({ "num_experts": n, "num_experts_per_tok": 2 }));
+        let router = kvad::model::ffn::Router::read(&config).unwrap();
+        let spec = crate::model::tests::tiny_spec();
+        let source = crate::model::tests::write_tensors(&spec, false, &[], "packed");
+        let files = [source.clone()];
+        let random = |shape: &[usize]| Tensor::randn(0f32, 1.0, shape, &Device::Cpu).unwrap();
+        let (gate, up, down, x) = (random(&[n, e]), random(&[n, 2 * width, e]), random(&[n, e, width]), random(&[16, e]));
+
+        let run = |up: &Tensor, down: &Tensor| {
+            let mut log = Vec::new();
+            let mut vault = Vault::open("test/gpu-cache-packed", &files, &spec, Some(GgmlDType::Q8_0), &mut |m| log.push(m.to_string()));
+            let tensors = HashMap::from([
+                ("gate.weight".to_string(), gate.clone()),
+                ("experts.gate_up_proj".to_string(), up.clone()),
+                ("experts.down_proj".to_string(), down.clone()),
+            ]);
+            let vb = Reader::new(candle_nn::VarBuilder::from_tensors(tensors, DType::F32, &Device::Cpu));
+            let out = {
+                let ld = Loader::new(Some(GgmlDType::Q8_0), Device::Cpu, &vault);
+                let moe = crate::ffn::Moe::load(&ld, &vb, e, width, &router, kvad::model::ffn::Shared::None).unwrap();
+                moe.forward(&x, 16, e).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            };
+            assert!(vb.seen().contains("experts.down_proj"), "a cached load must still count the stacks as read");
+            vault.finish(&mut |m| log.push(m.to_string()));
+            (out, log.join(" | "))
+        };
+        let (first, log) = run(&up, &down);
+        assert!(log.contains("cached for next time"), "{log}");
+        let (second, log) = run(&up.zeros_like().unwrap(), &down.zeros_like().unwrap());
+        assert!(log.contains("reading cached") && !log.contains("stale"), "{log}");
+        assert!(first.iter().any(|v| *v != 0.0));
+        assert_eq!(second, first);
+        std::fs::remove_file(&source).unwrap();
+    }
 }

@@ -267,7 +267,7 @@ impl Llm {
         let session = build(&files, &spec, progress)?;
 
         progress("reading tokenizer");
-        let tokenizer = Tokenizer::from_file(&files.tokenizer).map_err(|e| e.to_string())?;
+        let tokenizer = read_tokenizer(&files.tokenizer)?;
 
         let chat = match &files.tokenizer_config {
             Some(p) => ChatTemplate::from_tokenizer_config(p)?,
@@ -346,6 +346,16 @@ impl Llm {
             Some(t) => self.encode(&t.render(messages, tools, true)?),
             None => self.encode(messages.last().map(|m| m.content.as_str()).unwrap_or("")),
         }
+    }
+
+    /// Whether `prompt`, from [`Llm::encode_chat`], ends with a reasoning
+    /// trace already opened.
+    ///
+    /// Qwen3 writes `<think>` itself; the templates of Qwen3.5 and Qwen4 write
+    /// it at the end of the prompt, so the reply starts inside the trace and
+    /// the tag [`Thinking`](crate::chat::Thinking) looks for never arrives.
+    pub fn opens_trace(&self, prompt: &[u32]) -> bool {
+        opens_trace(&self.tokenizer, prompt)
     }
 
     /// Whether this model's template can be told about tools at all.
@@ -1115,11 +1125,78 @@ fn new_text<'a>(text: &'a str, previous: &str) -> &'a str {
     ""
 }
 
+/// The tokenizer, with the markers a reply is read by kept as text.
+///
+/// Decoding drops special tokens, and Qwen4 marks `</think>` and
+/// `<tool_call>` special where every Qwen before it marks them plain: the
+/// answer stayed inside the trace and no call was ever found. The library
+/// does not take the mark off a token, so it comes off in the file's JSON.
+fn read_tokenizer(path: &std::path::Path) -> Res<Tokenizer> {
+    let tokenizer = Tokenizer::from_file(path).map_err(|e| e.to_string())?;
+    let marker = |content: &str| crate::chat::MARKERS.contains(&content);
+    if !tokenizer.get_added_tokens_decoder().values().any(|t| t.special && marker(&t.content)) {
+        return Ok(tokenizer);
+    }
+    let mut json = weights::read_json(path)?;
+    for token in json["added_tokens"].as_array_mut().into_iter().flatten() {
+        if token["content"].as_str().is_some_and(marker) {
+            token["special"] = false.into();
+        }
+    }
+    Tokenizer::from_bytes(serde_json::to_vec(&json)?).map_err(|e| e.to_string().into())
+}
+
+fn opens_trace(tokenizer: &Tokenizer, prompt: &[u32]) -> bool {
+    let Some(open) = tokenizer.token_to_id(crate::chat::OPEN) else { return false };
+    let after = prompt.iter().rposition(|&id| id == open).map(|at| &prompt[at + 1..]);
+    // With special tokens kept: `</think>` may be one, and closes it.
+    after.is_some_and(|rest| tokenizer.decode(rest, false).is_ok_and(|s| s.trim().is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{added, finished, new_text, Llm, WINDOW};
+    use super::{added, finished, new_text, opens_trace, read_tokenizer, Llm, WINDOW};
     use nervus::rng::Rng;
     use tokenizers::Tokenizer;
+
+    /// Open at the end of the prompt (Qwen4), open with a newline after it
+    /// (Qwen3.5), closed at once (thinking off), and never opened (Qwen3).
+    #[test]
+    fn a_trace_the_prompt_opens_is_seen() {
+        let vocab = serde_json::json!({ "hi": 0, "\n": 1, "<think>": 2, "</think>": 3 });
+        let tok = serde_json::json!({
+            "version": "1.0", "added_tokens": [], "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "hi" },
+        });
+        let tok = Tokenizer::from_bytes(tok.to_string()).unwrap();
+        assert!(opens_trace(&tok, &[0, 2]));
+        assert!(opens_trace(&tok, &[0, 2, 1]));
+        assert!(!opens_trace(&tok, &[0, 2, 3]));
+        assert!(!opens_trace(&tok, &[2, 0, 3, 0]));
+        assert!(!opens_trace(&tok, &[0]));
+    }
+
+    /// Qwen4 marks them special, and a reply is unreadable without them.
+    #[test]
+    fn the_markers_of_a_reply_survive_decoding() {
+        let names = ["hi", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>"];
+        let vocab: serde_json::Map<_, _> = names.iter().enumerate().map(|(i, n)| (n.to_string(), i.into())).collect();
+        let added: Vec<_> = (1..names.len())
+            .map(|i| serde_json::json!({
+                "id": i, "content": names[i], "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false,
+            }))
+            .collect();
+        let json = serde_json::json!({
+            "version": "1.0", "added_tokens": added, "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "hi" },
+        });
+        let path = std::env::temp_dir().join(format!("kvad-markers-{}.json", std::process::id()));
+        std::fs::write(&path, json.to_string()).unwrap();
+        let tok = read_tokenizer(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(tok.decode(&[1, 0, 2, 3, 4, 5], true).unwrap(), "<think> hi </think> <tool_call> </tool_call>");
+        // Still one token each on the way in.
+        assert_eq!(tok.encode("<think></think>", false).unwrap().get_ids(), [1, 2]);
+    }
 
     #[test]
     fn new_text_is_what_the_last_token_added() {

@@ -674,6 +674,17 @@ pub(crate) fn attention(
     mask: Option<&Tensor>,
     scale: f64,
 ) -> candle_core::Result<Tensor> {
+    attend(q, k, v, mask, true, scale)
+}
+
+/// [`attention`] where each query reads positions of its own: `mask` is
+/// `[1, 1, m, seq]` in f32, zero where a query may look and -inf where not,
+/// and is applied as written rather than taken to be the causal one.
+pub(crate) fn attention_picked(q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor, scale: f64) -> candle_core::Result<Tensor> {
+    attend(q, k, v, Some(mask), false, scale)
+}
+
+fn attend(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, causal: bool, scale: f64) -> candle_core::Result<Tensor> {
     let (_, _, m, hd) = q.dims4()?;
     // A cache kept narrower than the arithmetic around it (`kv_store`).
     // The fused kernel wants one dtype, and accumulates in f32 whatever it
@@ -683,12 +694,20 @@ pub(crate) fn attention(
     let narrow = k.dtype() != q.dtype();
     // candle's kernel has no backward; the written-out attention has.
     if !crate::grad::tracked(&[q, k, v]) && fused(q.device(), hd, m) {
+        // The causal mask is the kernel's own; any other is handed to it.
+        let given = match mask {
+            Some(mask) if !causal => Some(mask.to_dtype(k.dtype())?.broadcast_as((1, q.dim(1)?, m, k.dim(2)?))?),
+            _ => None,
+        };
+        let ahead = causal && mask.is_some();
         if narrow {
-            let out = ops::sdpa(&q.to_dtype(k.dtype())?, k, v, None, mask.is_some(), scale as f32, 1.0)?;
+            let out = ops::sdpa(&q.to_dtype(k.dtype())?, k, v, given.as_ref(), ahead, scale as f32, 1.0)?;
             return out.to_dtype(q.dtype());
         }
-        return ops::sdpa(q, k, v, None, mask.is_some(), scale as f32, 1.0);
+        return ops::sdpa(q, k, v, given.as_ref(), ahead, scale as f32, 1.0);
     }
+    let mask = mask.map(|mask| mask.to_dtype(q.dtype())).transpose()?;
+    let mask = mask.as_ref();
     if narrow {
         return written_out(q, &k.to_dtype(q.dtype())?, &v.to_dtype(q.dtype())?, mask, scale);
     }
@@ -884,7 +903,7 @@ impl Session for GpuLlama {
 /// First rather than last, because the last pass is the expensive one: it
 /// attends to the whole prompt. And of the tiles, the odd-sized run of them
 /// before the whole chunks, for the same reason.
-fn next_pass(left: usize) -> usize {
+pub(crate) fn next_pass(left: usize) -> usize {
     match (left % QUERY_TILE, left % PREFILL_CHUNK) {
         (0, 0) => left.min(PREFILL_CHUNK),
         (0, tiles) => tiles,

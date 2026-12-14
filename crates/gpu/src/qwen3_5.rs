@@ -9,19 +9,17 @@
 //!     S <- S · e^g ;  δ = (v − Sᵀk)·β ;  S <- S + k⊗δ ;  y = Sᵀq
 //! ```
 //!
-//! `S` is `[v_heads, key_dim, value_dim]` and every line above is one
-//! broadcast against it — six kernels a layer rather than six per head. What
-//! is *not* batched is the sequence: each token's state depends on the last
-//! one's, so a prompt is a loop here in a way it is not for attention. The
-//! reference implementation has a chunked formulation that fixes this, and it
-//! wants its own session with a model to check against.
+//! `S` is `[v_heads, key_dim, value_dim]`, and each token's depends on the
+//! last one's. A decode step is the lines above. A prompt is read a chunk at a
+//! time, every layer over all of it, and the recurrence with it: written out,
+//! the `δ`s of a run of tokens are one triangular system, and
+//! [`delta_rule`] solves that with matrix products instead of a loop.
 //!
-//! The convolution keeps its window as a `[conv_dim, kernel − 1]` tensor and
-//! slides it with `cat` and `narrow`, which is the same two lines the CPU
-//! engine writes as an index shift.
+//! The convolution keeps its window as the last `kernel − 1` rows of its
+//! input: see [`causal_conv`].
 
 use crate::common::{
-    check_block, embedding, label, linear, report_failures, unread, unread_error, Embed, KvCache, kv_store, Loader, Proj, Reader,
+    causal_mask, check_block, embedding, label, linear, report_failures, unread, unread_error, Embed, KvCache, kv_store, Loader, Proj, Reader,
     Stored,
 };
 use crate::ffn::{Ffn, Hosted, Mlp, Moe};
@@ -60,39 +58,32 @@ impl Inputs {
         })
     }
 
-    /// `(qkv, z, b, a)` for one token: the convolution's input as
-    /// `[conv_dim, 1]`, the output gate as `[v_heads, v_head]`, and the write
-    /// strength and decay as `[v_heads]` in f32.
+    /// `(qkv, z, b, a)` for `m` tokens: the convolution's input as
+    /// `[m, conv_dim]`, the output gate as `[m, v_heads, v_head]`, and the
+    /// write strength and decay as `[m, v_heads]` in f32.
     ///
     /// Qwen3-Next's two matrices are laid out one *key* head at a time, which
-    /// is a `[n_k_head, stride]` view and four `narrow`s — the reshape the
+    /// is a `[m, n_k_head, stride]` view and four `narrow`s — the reshape the
     /// split spelling has to do by hand falls out of the layout here.
     fn project(&self, h: &Tensor, d: &Delta) -> Res<(Tensor, Tensor, Tensor, Tensor)> {
         let (nv, kh, vh, group) = (d.n_v_head, d.k_head, d.v_head, d.group());
+        let m = h.dim(0)?;
         Ok(match self {
             Inputs::Split { qkv, z, b, a } => (
-                qkv.forward(h)?.reshape((d.conv_dim, 1))?,
-                z.forward(h)?.reshape((nv, vh))?,
-                b.forward(h)?.reshape(nv)?.to_dtype(DType::F32)?,
-                a.forward(h)?.reshape(nv)?.to_dtype(DType::F32)?,
+                qkv.forward(h)?,
+                z.forward(h)?.reshape((m, nv, vh))?,
+                b.forward(h)?.to_dtype(DType::F32)?,
+                a.forward(h)?.to_dtype(DType::F32)?,
             ),
             Inputs::Fused { qkvz, ba } => {
                 let wide = group * vh;
-                let m = qkvz.forward(h)?.reshape((d.n_k_head, 2 * kh + 2 * wide))?;
-                let part = |at: usize, n: usize| m.narrow(1, at, n)?.contiguous();
-                let qkv = Tensor::cat(
-                    &[
-                        part(0, kh)?.flatten_all()?,
-                        part(kh, kh)?.flatten_all()?,
-                        part(2 * kh, wide)?.flatten_all()?,
-                    ],
-                    0,
-                )?
-                .reshape((d.conv_dim, 1))?;
-                let z = part(2 * kh + wide, wide)?.reshape((nv, vh))?;
+                let all = qkvz.forward(h)?.reshape((m, d.n_k_head, 2 * kh + 2 * wide))?;
+                let part = |at: usize, n: usize| all.narrow(2, at, n)?.contiguous()?.reshape((m, ()));
+                let qkv = Tensor::cat(&[part(0, kh)?, part(kh, kh)?, part(2 * kh, wide)?], 1)?;
+                let z = part(2 * kh + wide, wide)?.reshape((m, nv, vh))?;
 
-                let m = ba.forward(h)?.reshape((d.n_k_head, 2 * group))?;
-                let part = |at: usize| m.narrow(1, at, group)?.contiguous()?.reshape(nv);
+                let all = ba.forward(h)?.reshape((m, d.n_k_head, 2 * group))?;
+                let part = |at: usize| all.narrow(2, at, group)?.contiguous()?.reshape((m, nv));
                 (qkv, z, part(0)?.to_dtype(DType::F32)?, part(group)?.to_dtype(DType::F32)?)
             }
         })
@@ -117,7 +108,7 @@ impl Inputs {
 
 struct DeltaNet {
     inputs: Inputs,
-    /// `[conv_dim, kernel]`, one filter per channel.
+    /// `[kernel, conv_dim]`, one filter per channel.
     conv: Tensor,
     dt_bias: Tensor,
     /// `-exp(A_log)`, folded once at load: the decay is always used this way
@@ -165,18 +156,19 @@ impl Hyper {
         })
     }
 
-    /// `(in, share)`: the sublayer's input `[1, e]`, and each stream's share
-    /// of its output, `[hc, 1]` (empty for the last one).
+    /// `(in, share)`: the sublayer's input `[m, e]`, and each stream's share
+    /// of its output, `[m, hc, 1]` (`None` for the last one).
     fn mix(&self, x: &Tensor, eps: f32) -> Res<(Tensor, Option<Tensor>)> {
         let (hc, e) = self.norm.dims2()?;
-        let n = group_norm(&x.reshape((hc, e))?, &self.norm, eps)?;
-        let flat = n.reshape((1, hc * e))?;
+        let m = x.dim(0)?;
+        let n = group_norm(&x.reshape((m, hc, e))?, &self.norm, eps)?;
+        let flat = n.reshape((m, hc * e))?;
         let low = ops::silu(&(self.down.forward(&flat)? / hc as f64)?)?;
-        let w = ops::sigmoid(&self.up.forward(&low)?)?.reshape((hc, e))?;
-        let mixed = (w.mul(&n)?.sum_keepdim(0)? / hc as f64)?;
+        let w = ops::sigmoid(&self.up.forward(&low)?)?.reshape((m, hc, e))?;
+        let mixed = (w.mul(&n)?.sum(1)? / hc as f64)?;
         let share = match &self.inject {
             None => None,
-            Some(m) => Some((ops::sigmoid(&(m.forward(&flat)? / hc as f64)?)? * 2.0)?.reshape((hc, 1))?),
+            Some(p) => Some((ops::sigmoid(&(p.forward(&flat)? / hc as f64)?)? * 2.0)?.reshape((m, hc, 1))?),
         };
         Ok((mixed, share))
     }
@@ -190,21 +182,40 @@ impl Hyper {
     }
 }
 
-/// RMSNorm of each row of `x` `[hc, e]`, each with its own row of `w`; in
-/// f32 whatever the activations are.
+/// RMSNorm of each of `m` tokens' streams, `x` `[m, hc, e]`, each stream with
+/// its own row of `w`; in f32 whatever the activations are.
 fn group_norm(x: &Tensor, w: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
     let dtype = x.dtype();
     let x = x.to_dtype(DType::F32)?;
-    let r = (x.sqr()?.mean_keepdim(1)? + eps as f64)?.sqrt()?;
-    x.broadcast_div(&r)?.mul(&w.to_dtype(DType::F32)?)?.to_dtype(dtype)
+    let r = (x.sqr()?.mean_keepdim(2)? + eps as f64)?.sqrt()?;
+    x.broadcast_div(&r)?.broadcast_mul(&w.to_dtype(DType::F32)?)?.to_dtype(dtype)
 }
 
-/// `x + share · y` on every stream: `x` `[1, hc × e]`, `y` `[1, e]`,
-/// `share` `[hc, 1]`.
+/// `x + share · y` on every stream: `x` `[m, hc × e]`, `y` `[m, e]`,
+/// `share` `[m, hc, 1]`.
 fn inject(x: &Tensor, y: &Tensor, share: &Tensor) -> candle_core::Result<Tensor> {
-    let (hc, _) = share.dims2()?;
+    let (m, hc, _) = share.dims3()?;
     let e = y.dim(1)?;
-    x.reshape((hc, e))?.add(&y.broadcast_mul(share)?)?.reshape((1, hc * e))
+    x.reshape((m, hc, e))?.add(&y.unsqueeze(1)?.broadcast_mul(share)?)?.reshape((m, hc * e))
+}
+
+/// A depthwise causal convolution over `m` new rows `[m, channels]`, and the
+/// window for the next ones.
+///
+/// `window` holds the `(kernel − 1) × dilation` rows before these, oldest
+/// first, and `filter` is `[kernel, channels]`, its last tap the current row's.
+/// So tap `j` of every output is one run of `m` rows, `j × dilation` down.
+fn causal_conv(window: &Tensor, new: &Tensor, filter: &Tensor, dilation: usize) -> candle_core::Result<(Tensor, Tensor)> {
+    let m = new.dim(0)?;
+    let full = Tensor::cat(&[window, new], 0)?;
+    let tap = |j: usize| full.narrow(0, j * dilation, m)?.broadcast_mul(&filter.narrow(0, j, 1)?);
+    let mut out = tap(0)?;
+    for j in 1..filter.dim(0)? {
+        out = (out + tap(j)?)?;
+    }
+    // A copy: a view would keep the whole chunk's input alive.
+    let next = full.narrow(0, m, window.dim(0)?)?.force_contiguous()?;
+    Ok((out, next))
 }
 
 /// Per-layer embeddings; see the CPU engine's `Ple`. The table stays in
@@ -220,14 +231,12 @@ struct Ple {
     norm_key: Tensor,
     norm_query: Tensor,
     norm_conv: Tensor,
-    /// `[hc × e, kernel]`.
+    /// `[kernel, hc × e]`.
     conv: Tensor,
-    /// The window's columns the filter's taps read, the current input last.
-    taps: Tensor,
 }
 
 /// An n-gram layer's state: the last tokens, nearest first, and the
-/// convolution's window `[hc × e, (kernel − 1) × ngram]`, oldest first.
+/// convolution's window `[(kernel − 1) × ngram, hc × e]`, oldest first.
 struct PleState {
     history: Vec<u32>,
     window: Tensor,
@@ -257,8 +266,6 @@ impl Ple {
         let norm = |name: &str| -> Res<Tensor> {
             Ok((vb.get(hc * e, name)?.to_dtype(DType::F32)? + 1.0)?.reshape((hc, e))?.to_device(device)?)
         };
-        let len = st.ple_window();
-        let taps: Vec<u32> = (0..st.ple_kernel).map(|j| (len - (st.ple_kernel - 1 - j) * st.ngram) as u32).collect();
         Ok(Ple {
             table,
             mult: st.multipliers(nth),
@@ -268,43 +275,40 @@ impl Ple {
             norm_key: norm("norm_key.weight")?,
             norm_query: norm("norm_query.weight")?,
             norm_conv: norm("norm_conv.weight")?,
-            conv: vb.conv(hc * e, st.ple_kernel, "conv1d.weight")?.to_dtype(DType::F32)?.to_device(device)?,
-            taps: Tensor::from_vec(taps, st.ple_kernel, device)?,
+            conv: vb.conv(hc * e, st.ple_kernel, "conv1d.weight")?.to_dtype(DType::F32)?.t()?.contiguous()?.to_device(device)?,
         })
     }
 
-    /// What this layer adds to the streams `x` `[1, hc × e]` for `token`.
-    fn step(&self, st: &Streams, x: &Tensor, token: u32, state: &mut PleState, eps: f32) -> Res<Tensor> {
+    /// What this layer adds to the streams `x` `[m, hc × e]` for `tokens`.
+    fn step(&self, st: &Streams, x: &Tensor, tokens: &[u32], state: &mut PleState, eps: f32) -> Res<Tensor> {
         let (hc, e) = self.norm_key.dims2()?;
-        let before = st.before(&state.history);
-        state.history.rotate_right(1);
-        state.history[0] = token;
-
+        let m = tokens.len();
         let width = self.table.cols;
-        let mut emb = vec![0.0f32; self.heads.len() * width];
-        for (row, out) in st.rows(&self.heads, &self.mult, token, &before).into_iter().zip(emb.chunks_mut(width)) {
-            self.table.row_into(row as usize, out);
+        let mut emb = vec![0.0f32; m * st.ple_dim];
+        for (&token, emb) in tokens.iter().zip(emb.chunks_mut(st.ple_dim)) {
+            let before = st.before(&state.history);
+            state.history.rotate_right(1);
+            state.history[0] = token;
+            for (row, out) in st.rows(&self.heads, &self.mult, token, &before).into_iter().zip(emb.chunks_mut(width)) {
+                self.table.row_into(row as usize, out);
+            }
         }
         let dtype = x.dtype();
-        let emb = Tensor::from_vec(emb, (1, st.ple_dim), x.device())?.to_dtype(dtype)?;
+        let emb = Tensor::from_vec(emb, (m, st.ple_dim), x.device())?.to_dtype(dtype)?;
 
-        let key = group_norm(&self.key.forward(&emb)?.reshape((hc, e))?, &self.norm_key, eps)?;
-        let value = self.value.forward(&emb)?;
-        let query = group_norm(&x.reshape((hc, e))?, &self.norm_query, eps)?;
+        let key = group_norm(&self.key.forward(&emb)?.reshape((m, hc, e))?, &self.norm_key, eps)?;
+        let value = self.value.forward(&emb)?.unsqueeze(1)?;
+        let query = group_norm(&x.reshape((m, hc, e))?, &self.norm_query, eps)?;
         // The gate's signed square root, in f32: `sign(g)·√max(|g|, 1e-6)`.
-        let g = (key.to_dtype(DType::F32)?.mul(&query.to_dtype(DType::F32)?)?.sum_keepdim(1)? / (e as f64).sqrt())?;
+        let g = (key.to_dtype(DType::F32)?.mul(&query.to_dtype(DType::F32)?)?.sum_keepdim(2)? / (e as f64).sqrt())?;
         let root = g.abs()?.clamp(1e-6, f64::INFINITY)?.sqrt()?.mul(&g.sign()?)?;
-        let gated = value.to_dtype(DType::F32)?.broadcast_mul(&ops::sigmoid(&root)?)?; // [hc, e]
-        let normed = group_norm(&gated, &self.norm_conv, eps)?.reshape((hc * e, 1))?;
+        let gated = value.to_dtype(DType::F32)?.broadcast_mul(&ops::sigmoid(&root)?)?; // [m, hc, e]
+        let normed = group_norm(&gated, &self.norm_conv, eps)?.reshape((m, hc * e))?;
 
-        // Dilated and depthwise: the window and this input side by side, and
-        // the filter's taps picked out of them by column.
-        let full = Tensor::cat(&[&state.window, &normed], 1)?;
-        let conved = full.index_select(&self.taps, 1)?.mul(&self.conv)?.sum(1)?;
-        let len = state.window.dim(1)?;
-        state.window = full.narrow(1, 1, len)?.contiguous()?;
-        let out = (gated.reshape(hc * e)? + ops::silu(&conved)?)?;
-        Ok(out.reshape((1, hc * e))?.to_dtype(dtype)?)
+        let (conved, window) = causal_conv(&state.window, &normed, &self.conv, st.ngram)?;
+        state.window = window;
+        let out = (gated.reshape((m, hc * e))? + ops::silu(&conved)?)?;
+        Ok(out.to_dtype(dtype)?)
     }
 
     fn params(&self) -> usize {
@@ -317,9 +321,10 @@ impl Ple {
 }
 
 impl Indexer {
-    /// Which cached positions a query at `n − 1` reads: `None` for all of
-    /// them, which is every query that sees `budget + ratio − 1` tokens or
-    /// fewer, and which needs nothing read back.
+    /// Which cached positions each of the `m` queries from `pos` on reads, in
+    /// order: `None` if every one reads all it can see, which is every query
+    /// that sees `budget + ratio − 1` tokens or fewer, and which needs
+    /// nothing read back.
     #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
@@ -331,9 +336,9 @@ impl Indexer {
         rope_dim: usize,
         pos: usize,
         eps: f32,
-    ) -> Res<Option<Tensor>> {
-        let n = pos + 1;
-        let (blocks, keep) = (n / ratio, budget / ratio);
+    ) -> Res<Option<Vec<Vec<u32>>>> {
+        let m = h.dim(0)?;
+        let (blocks, keep) = ((pos + m) / ratio, budget / ratio);
         if blocks <= keep {
             return Ok(None);
         }
@@ -344,14 +349,14 @@ impl Indexer {
                 false => Tensor::cat(&[rot, t.narrow(3, rope_dim, dim - rope_dim)?.contiguous()?], 3),
             }
         };
-        let q = linear(h, &self.qk, None)?.narrow(1, 0, heads * dim)?.reshape((heads, dim))?.to_dtype(DType::F32)?;
-        let q = crate::grad::rms_norm(&q.contiguous()?, &self.q_norm.to_dtype(DType::F32)?, eps)?;
+        let q = linear(h, &self.qk, None)?.narrow(1, 0, heads * dim)?.contiguous()?.reshape((m, heads, dim))?.to_dtype(DType::F32)?;
+        let q = crate::grad::rms_norm(&q, &self.q_norm.to_dtype(DType::F32)?, eps)?;
         let q = rope(
-            &q.reshape((1, heads, 1, dim))?,
-            &cos.narrow(0, pos, 1)?.to_dtype(DType::F32)?,
-            &sin.narrow(0, pos, 1)?.to_dtype(DType::F32)?,
+            &q.transpose(0, 1)?.contiguous()?.unsqueeze(0)?,
+            &cos.narrow(0, pos, m)?.contiguous()?.to_dtype(DType::F32)?,
+            &sin.narrow(0, pos, m)?.contiguous()?.to_dtype(DType::F32)?,
         )?
-        .reshape((heads, dim))?;
+        .reshape((heads * m, dim))?;
 
         let pooled = keys.narrow(0, 0, blocks * ratio)?.to_dtype(DType::F32)?.reshape((blocks, ratio, dim))?.mean(1)?;
         let k = crate::grad::rms_norm(&pooled.contiguous()?, &self.k_norm.to_dtype(DType::F32)?, eps)?;
@@ -363,15 +368,116 @@ impl Indexer {
             &sin.index_select(&starts, 0)?.to_dtype(DType::F32)?,
         )?
         .reshape((blocks, dim))?;
-        let scores = q.matmul(&k.t()?)?.relu()?.sum(0)?.to_vec1::<f32>()?;
+        let scores = q.matmul(&k.t()?)?.relu()?.reshape((heads, m, blocks))?.sum(0)?.to_vec2::<f32>()?;
 
-        let mut order: Vec<usize> = (0..blocks).collect();
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-        let mut chosen: Vec<u32> =
-            order[..keep].iter().flat_map(|&b| (b * ratio) as u32..((b + 1) * ratio) as u32).collect();
-        chosen.extend((blocks * ratio) as u32..n as u32);
-        Ok(Some(Tensor::from_vec(chosen.clone(), chosen.len(), keys.device())?))
+        // A block is there for a query once all of it is in the past, so the
+        // rows of one pass choose from different numbers of them.
+        let picks = scores.iter().enumerate().map(|(i, scores)| {
+            let n = pos + i + 1;
+            let blocks = n / ratio;
+            let mut order: Vec<usize> = (0..blocks).collect();
+            if blocks > keep {
+                order.select_nth_unstable_by(keep - 1, |&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+                order.truncate(keep);
+                order.sort_unstable();
+            }
+            let chosen = order.iter().flat_map(|&b| (b * ratio) as u32..((b + 1) * ratio) as u32);
+            chosen.chain((blocks * ratio) as u32..n as u32).collect()
+        });
+        Ok(Some(picks.collect()))
     }
+}
+
+/// How many tokens [`delta_rule`] takes at once: its triangles are this
+/// squared, for every value head.
+const SOLVE: usize = 64;
+
+/// The masks [`delta_rule`] needs, `[SOLVE, SOLVE]` each.
+struct Triangles {
+    /// The identity.
+    one: Tensor,
+    /// 1 on the diagonal and below it.
+    lower: Tensor,
+    /// What is below the diagonal, taken apart by the step that solves it:
+    /// the lower left quarter of every `2w × 2w` block down the diagonal, for
+    /// `w` = 1, 2, 4 and on.
+    levels: Vec<Tensor>,
+}
+
+impl Triangles {
+    fn new(device: &Device) -> candle_core::Result<Self> {
+        let mask = |keep: &dyn Fn(usize, usize) -> bool| {
+            let m: Vec<f32> = (0..SOLVE * SOLVE).map(|i| f32::from(u8::from(keep(i / SOLVE, i % SOLVE)))).collect();
+            Tensor::from_vec(m, (SOLVE, SOLVE), device)
+        };
+        Ok(Triangles {
+            one: mask(&|t, j| t == j)?,
+            lower: mask(&|t, j| j <= t)?,
+            levels: (0..SOLVE.ilog2())
+                .map(|l| mask(&|t, j| t >> (l + 1) == j >> (l + 1) && t >> l == (j >> l) + 1))
+                .collect::<candle_core::Result<_>>()?,
+        })
+    }
+}
+
+/// A delta net's recurrence over `m` tokens, `m` at most [`SOLVE`], as matrix
+/// products: `(y, S)`, the answers `[v_heads, m, value_dim]` and the state
+/// after the last.
+///
+/// `s` is `[v_heads, key_dim, value_dim]`; `q`, `k` and `v` are
+/// `[v_heads, m, ·]`, `beta` and the log of the decay `g` are `[v_heads, m]`;
+/// all in f32. One token at a time it is
+///
+/// ```text
+///     S <- S · e^g ;  δ = (v − Sᵀk)·β ;  S <- S + k⊗δ ;  y = Sᵀq
+/// ```
+///
+/// so after token `t` the state is what it started as and every write since,
+/// each decayed by the tokens after it. With `G` the running sum of `g`:
+///
+/// ```text
+///     S_t = e^G_t · S_0 + Σ_{j ≤ t} e^(G_t − G_j) · k_j ⊗ δ_j
+/// ```
+///
+/// Put that in `δ_t`'s own line and the `δ`s are the only unknowns, each
+/// depending on the ones before it: `(I + L) δ = β (v − e^G · k S_0)`, with
+/// `L_tj = β_t · e^(G_t − G_j) · (k_t · k_j)` below the diagonal. Nothing in it
+/// is as large as the state, and the system is solved by doubling. Where `X`
+/// inverts each `w × w` block on the diagonal, `X − X C X` inverts each
+/// `2w × 2w` one, `C` being the quarters of `L` between them: six steps for
+/// 64 tokens. A key is a unit vector and `β` and `e^g` are at most 1, so each
+/// write only ever shrinks what it reads, and no number in `X` exceeds 1.
+fn delta_rule(s: &Tensor, q: &Tensor, k: &Tensor, v: &Tensor, beta: &Tensor, g: &Tensor, tri: &Triangles) -> candle_core::Result<(Tensor, Tensor)> {
+    let (nv, m, _) = k.dims3()?;
+    let cut = |t: &Tensor| t.narrow(0, 0, m)?.narrow(1, 0, m)?.contiguous();
+    let lower = cut(&tri.lower)?;
+    // `e^-100` is 0 in f32, and a sum of infinities is not a number.
+    let sum = g.clamp(-100.0, 0.0)?.matmul(&lower.t()?.contiguous()?)?;
+    let faded = sum.exp()?.reshape((nv, m, 1))?;
+    // Above the diagonal the difference is positive and can overflow, and is
+    // masked out below: hence the clamp.
+    let decay = sum.reshape((nv, m, 1))?.broadcast_sub(&sum.reshape((nv, 1, m))?)?.clamp(f64::NEG_INFINITY, 0.0)?.exp()?;
+    let beta = beta.reshape((nv, m, 1))?;
+    let kt = k.transpose(1, 2)?;
+
+    let mut delta = (v - k.matmul(s)?.broadcast_mul(&faded)?)?.broadcast_mul(&beta)?;
+    if m > 1 {
+        let l = k.matmul(&kt)?.mul(&decay)?.broadcast_mul(&beta)?;
+        // `X` starts as the identity, so the first step needs no product.
+        let mut x = cut(&tri.one)?.broadcast_sub(&l.broadcast_mul(&cut(&tri.levels[0])?)?)?;
+        for (level, mask) in tri.levels.iter().enumerate().skip(1) {
+            if m > 1 << level {
+                x = (&x - x.matmul(&l.broadcast_mul(&cut(mask)?)?)?.matmul(&x)?)?;
+            }
+        }
+        delta = x.matmul(&delta)?;
+    }
+
+    let reads = q.matmul(&kt)?.mul(&decay)?.broadcast_mul(&lower)?;
+    let y = (q.matmul(s)?.broadcast_mul(&faded)? + reads.matmul(&delta)?)?;
+    let writes = k.broadcast_mul(&decay.narrow(1, m - 1, 1)?.transpose(1, 2)?)?;
+    let s = (s.broadcast_mul(&faded.narrow(1, m - 1, 1)?)? + writes.transpose(1, 2)?.matmul(&delta)?)?;
+    Ok((y, s))
 }
 
 enum Mixer {
@@ -392,7 +498,7 @@ struct Block {
 
 /// What one linear layer carries between tokens.
 struct State {
-    /// `[conv_dim, kernel - 1]`
+    /// `[kernel - 1, conv_dim]`
     conv: Tensor,
     /// `[v_heads, key_head, value_head]`
     s: Tensor,
@@ -425,6 +531,7 @@ pub struct GpuQwen35 {
     ple: Vec<Option<PleState>>,
     /// Per attention layer with an indexer: every raw index key, `[seq, dim]`.
     index_keys: Vec<Option<Tensor>>,
+    triangles: Triangles,
 }
 
 impl GpuQwen35 {
@@ -536,7 +643,9 @@ impl GpuQwen35 {
                         inputs: Inputs::load(&ld, &la, e, &delta, family)?,
                         conv: to_dev(
                             la.conv(delta.conv_dim, delta.conv, "conv1d.weight")?
-                                .to_dtype(compute)?,
+                                .to_dtype(compute)?
+                                .t()?
+                                .contiguous()?,
                         )?,
                         dt_bias: to_dev(la.get(delta.n_v_head, "dt_bias")?.to_dtype(DType::F32)?)?,
                         neg_a: to_dev(a_log.to_dtype(DType::F32)?.exp()?.neg()?)?,
@@ -612,6 +721,7 @@ impl GpuQwen35 {
         let cos = angles.cos()?.to_dtype(compute)?;
         let sin = angles.sin()?.to_dtype(compute)?;
 
+        let triangles = Triangles::new(&device)?;
         crate::model::settled(&device)?;
 
         Ok(GpuQwen35 {
@@ -635,6 +745,7 @@ impl GpuQwen35 {
             index_keys: (0..spec.n_layer).map(|_| None).collect(),
             streams,
             spec,
+            triangles,
         })
     }
 
@@ -651,84 +762,76 @@ impl GpuQwen35 {
         x.broadcast_div(&norm)
     }
 
-    /// One token through a gated delta net.
+    /// `m` tokens through a gated delta net.
     fn linear_step(&self, net: &DeltaNet, h: &Tensor, layer: usize) -> Res<(Tensor, State)> {
         let d = &self.delta;
         let (nv, kh, vh) = (d.n_v_head, d.k_head, d.v_head);
+        let m = h.dim(0)?;
 
-        // ---- the depthwise causal convolution ---------------------------
-        // The window already holds the previous `kernel − 1` inputs, so
-        // appending this one makes the whole filter's view, and dropping the
-        // oldest column afterwards is the slide.
         let (qkv, z, b, a) = net.inputs.project(h, d)?;
         let state = self.state[layer].as_ref().ok_or("linear layer has no state")?;
-        let window = Tensor::cat(&[&state.conv, &qkv], 1)?;
-        let conved = window.mul(&net.conv)?.sum(1)?;
-        let conved = ops::silu(&conved)?;
-        let next_conv = window.narrow(1, 1, d.conv - 1)?.contiguous()?;
-
-        let q = conved.narrow(0, 0, d.key_dim)?.reshape((d.n_k_head, kh))?;
-        let k = conved.narrow(0, d.key_dim, d.key_dim)?.reshape((d.n_k_head, kh))?;
-        let v = conved.narrow(0, 2 * d.key_dim, d.value_dim)?.reshape((nv, vh))?;
+        let (conved, conv) = causal_conv(&state.conv, &qkv, &net.conv, 1)?;
+        let conved = ops::silu(&conved)?.to_dtype(DType::F32)?;
 
         // Query and key heads are shared: `group` value heads read each one.
-        let group = d.group();
-        let spread = |t: &Tensor| -> candle_core::Result<Tensor> {
-            t.unsqueeze(1)?.expand((d.n_k_head, group, kh))?.reshape((nv, kh))
+        // Everything the rule wants is `[v_heads, m, ·]`.
+        let spread = |at: usize| -> candle_core::Result<Tensor> {
+            let t = conved.narrow(1, at, d.key_dim)?.contiguous()?.reshape((m, d.n_k_head, 1, kh))?;
+            Self::l2(&t)?.expand((m, d.n_k_head, d.group(), kh))?.reshape((m, nv, kh))?.transpose(0, 1)?.contiguous()
         };
-        let q = Self::l2(&spread(&q)?)?;
-        let q = (q * (1.0 / (kh as f64).sqrt()))?;
-        let k = Self::l2(&spread(&k)?)?;
+        let q = (spread(0)? * (1.0 / (kh as f64).sqrt()))?;
+        let k = spread(d.key_dim)?;
+        let v = conved.narrow(1, 2 * d.key_dim, d.value_dim)?.contiguous()?.reshape((m, nv, vh))?.transpose(0, 1)?.contiguous()?;
 
-        let beta = ops::sigmoid(&b)?;
         // `softplus`, and then the decay. Both in f32 whatever the activations
         // are: the reference is explicit that `A` becomes `-inf` in fp16.
-        let sp = ((a + &net.dt_bias)?.exp()? + 1.0)?.log()?;
-        let decay = net.neg_a.mul(&sp)?.exp()?.to_dtype(self.dtype)?;
-        let beta = beta.to_dtype(self.dtype)?;
+        let beta = ops::sigmoid(&b)?.t()?.contiguous()?;
+        let sp = (a.broadcast_add(&net.dt_bias)?.exp()? + 1.0)?.log()?;
+        let g = sp.broadcast_mul(&net.neg_a)?.t()?.contiguous()?;
 
-        // S <- S·e^g ; δ = (v − Sᵀk)·β ; S <- S + k⊗δ ; y = Sᵀq
-        let s = state.s.broadcast_mul(&decay.reshape((nv, 1, 1))?)?;
-        let k3 = k.reshape((nv, kh, 1))?;
-        let mem = s.broadcast_mul(&k3)?.sum(1)?;
-        let delta = (v - mem)?.broadcast_mul(&beta.reshape((nv, 1))?)?;
-        let s = (s + k3.broadcast_mul(&delta.reshape((nv, 1, vh))?)?)?;
-        let out = s.broadcast_mul(&q.reshape((nv, kh, 1))?)?.sum(1)?;
+        let mut s = state.s.to_dtype(DType::F32)?;
+        let mut outs = Vec::with_capacity(m.div_ceil(SOLVE));
+        for at in (0..m).step_by(SOLVE) {
+            let part = |t: &Tensor| t.narrow(1, at, SOLVE.min(m - at))?.contiguous();
+            let (y, after) = delta_rule(&s, &part(&q)?, &part(&k)?, &part(&v)?, &part(&beta)?, &part(&g)?, &self.triangles)?;
+            s = after;
+            outs.push(y);
+        }
+        let out = Tensor::cat(&outs, 1)?.transpose(0, 1)?.contiguous()?.to_dtype(self.dtype)?; // [m, nv, vh]
 
         // The gated norm scales by `w` itself — not by `1 + w`, which is what
         // every *other* norm in this architecture does.
-        let out = crate::grad::rms_norm(&out.contiguous()?, &net.norm, self.spec.eps)?;
+        let out = crate::grad::rms_norm(&out, &net.norm, self.spec.eps)?;
         let gate = match d.sigmoid_gate {
             true => ops::sigmoid(&z)?,
             false => ops::silu(&z)?,
         };
-        let out = out.mul(&gate)?;
-
-        let out = net.out.forward(&out.reshape((1, d.value_dim))?)?;
-        Ok((out, State { conv: next_conv, s }))
+        let out = net.out.forward(&out.mul(&gate)?.reshape((m, d.value_dim))?)?;
+        Ok((out, State { conv, s: s.to_dtype(self.dtype)? }))
     }
 
-    /// One token through a full-attention layer.
-    fn full_step(&self, attn: &Attn, h: &Tensor, cache: &mut KvCache, index_keys: &mut Option<Tensor>) -> Res<Tensor> {
+    /// `m` tokens through a full-attention layer. `mask` is the causal one, and
+    /// `None` for one token, which has nothing ahead of it to hide.
+    fn full_step(&self, attn: &Attn, h: &Tensor, mask: Option<&Tensor>, cache: &mut KvCache, index_keys: &mut Option<Tensor>) -> Res<Tensor> {
         let spec = &self.spec;
         let (hd, nh, nkv) = (spec.head_dim, spec.n_head, spec.n_kv_head);
-        let pos = self.pos;
+        let (pos, m) = (self.pos, h.dim(0)?);
 
         // `q_proj` is twice as wide as the queries: per head, the query then
         // its output gate.
-        let qg = linear(h, &attn.q, None)?.reshape((1, nh, hd * 2))?;
+        let qg = linear(h, &attn.q, None)?.reshape((m, nh, hd * 2))?;
         let q = qg.narrow(2, 0, hd)?.contiguous()?;
-        let gate = qg.narrow(2, hd, hd)?.contiguous()?.reshape((1, nh * hd))?;
+        let gate = qg.narrow(2, hd, hd)?.contiguous()?.reshape((m, nh * hd))?;
 
-        let q = crate::grad::rms_norm(&q, &attn.q_norm, spec.eps)?.reshape((1, 1, nh, hd))?;
-        let k = linear(h, &attn.k, None)?.reshape((1, 1, nkv, hd))?;
+        let q = crate::grad::rms_norm(&q, &attn.q_norm, spec.eps)?.reshape((1, m, nh, hd))?;
+        let k = linear(h, &attn.k, None)?.reshape((1, m, nkv, hd))?;
         let k = crate::grad::rms_norm(&k.contiguous()?, &attn.k_norm, spec.eps)?;
-        let v = linear(h, &attn.v, None)?.reshape((1, 1, nkv, hd))?;
+        let v = linear(h, &attn.v, None)?.reshape((1, m, nkv, hd))?;
 
         // Partial RoPE: the first `rope_dim` of each head rotates, the rest
         // carries no position at all.
-        let cos = self.cos.narrow(0, pos, 1)?.contiguous()?;
-        let sin = self.sin.narrow(0, pos, 1)?.contiguous()?;
+        let cos = self.cos.narrow(0, pos, m)?.contiguous()?;
+        let sin = self.sin.narrow(0, pos, m)?.contiguous()?;
         let part = |t: &Tensor| -> candle_core::Result<Tensor> {
             let t = t.transpose(1, 2)?.contiguous()?;
             let rot = t.narrow(3, 0, self.rope_dim)?.contiguous()?;
@@ -747,10 +850,11 @@ impl GpuQwen35 {
 
         let (k, v) = cache.push(&k, &v)?;
 
-        // Qwen3.8-Flash-Next: keep this token's index key, and attend only to
-        // the positions the indexer picks once there are more than its budget.
+        // Qwen3.8-Flash-Next: keep these tokens' index keys, and let each
+        // attend only to the positions the indexer picks for it once there are
+        // more than its budget.
         let index = self.streams.as_ref().and_then(|(s, _)| s.indexer);
-        let (k, v) = match (&attn.indexer, index) {
+        let chosen = match (&attn.indexer, index) {
             (Some(ix), Some(shape)) => {
                 let (heads, dim) = (shape.0, shape.1);
                 let key = linear(h, &ix.qk, None)?.narrow(1, heads * dim, dim)?.contiguous()?;
@@ -760,21 +864,35 @@ impl GpuQwen35 {
                 };
                 let chosen = ix.select(h, &keys, shape, &self.cos, &self.sin, self.rope_dim, pos, spec.eps)?;
                 *index_keys = Some(keys);
-                match chosen {
-                    None => (k, v),
-                    Some(at) => (k.contiguous()?.index_select(&at, 2)?, v.contiguous()?.index_select(&at, 2)?),
-                }
+                chosen
             }
-            _ => (k, v),
+            _ => None,
         };
 
         // `attention` folds the query heads onto their KV head rather than
         // copying the KV head out per query head, and takes the fused kernel
-        // where it is trustworthy. One token, so no mask: the cache holds
-        // only earlier positions and there is nothing ahead to hide.
+        // where it is trustworthy.
         let scale = 1.0 / (hd as f64).sqrt();
-        let out = crate::model::attention(&q, &k, &v, None, scale)?;
-        let out = out.transpose(1, 2)?.reshape((1, nh * hd))?;
+        let out = match chosen {
+            None => crate::model::attention(&q, &k, &v, mask, scale)?,
+            // One token gathers what it reads, and is spared the rest.
+            Some(rows) if m == 1 => {
+                let at = Tensor::from_slice(&rows[0], rows[0].len(), &self.device)?;
+                let (k, v) = (k.contiguous()?.index_select(&at, 2)?, v.contiguous()?.index_select(&at, 2)?);
+                crate::model::attention(&q, &k, &v, None, scale)?
+            }
+            // Several read different positions, so each has a row of a mask.
+            Some(rows) => {
+                let total = pos + m;
+                let mut mask = vec![f32::NEG_INFINITY; m * total];
+                for (row, seen) in mask.chunks_mut(total).zip(&rows) {
+                    seen.iter().for_each(|&j| row[j as usize] = 0.0);
+                }
+                let mask = Tensor::from_vec(mask, (1, 1, m, total), &self.device)?;
+                crate::model::attention_picked(&q, &k, &v, &mask, scale)?
+            }
+        };
+        let out = out.transpose(1, 2)?.reshape((m, nh * hd))?;
 
         // The gate, which is what `attn_output_gate` names.
         let out = out.mul(&ops::sigmoid(&gate)?)?;
@@ -783,81 +901,76 @@ impl GpuQwen35 {
 }
 
 impl GpuQwen35 {
-    /// Run `tokens` and return logits for the last one.
-    ///
-    /// A loop, and not a batched pass. A recurrent layer's state at position
-    /// `t` depends on its state at `t − 1`, so a prompt cannot be one matmul
-    /// the way attention's can. The reference implementation has a chunked
-    /// formulation that recovers most of it; writing that wants a model to
-    /// check against, and this is correct in the meantime.
+    /// Run `tokens` in one pass and return logits for the last one: every
+    /// layer takes all of them before the next layer takes any.
     fn run(&mut self, tokens: &[u32]) -> Res<Vec<f32>> {
         let spec = self.spec.clone();
-        let mut last = Vec::new();
-        for &token in tokens {
-            let ids = Tensor::from_slice(&[token], (1,), &self.device)?;
-            let mut x = self.embed.rows(&ids)?.to_dtype(self.dtype)?;
+        let m = tokens.len();
+        let ids = Tensor::from_slice(tokens, m, &self.device)?;
+        let mut x = self.embed.rows(&ids)?.to_dtype(self.dtype)?;
 
-            // Every stream starts as the embedding.
-            if let Some((st, _)) = &self.streams {
-                x = x.repeat((1, st.hc))?;
-            }
+        let mask = (m > 1).then(|| causal_mask(m, self.pos, &self.device, self.dtype)).transpose()?;
 
-            for l in 0..self.blocks.len() {
-                let (h, share) = match &self.blocks[l].residual {
-                    Residual::Plain { attn_norm, .. } => (crate::grad::rms_norm(&x, attn_norm, spec.eps)?, None),
-                    Residual::Hyper { attn, ple, .. } => {
-                        if let (Some(ple), Some((st, _))) = (ple, &self.streams) {
-                            let state = self.ple[l].as_mut().ok_or("n-gram layer has no state")?;
-                            x = (&x + ple.step(st, &x, token, state, spec.eps)?)?;
-                        }
-                        attn.mix(&x, spec.eps)?
-                    }
-                };
-                let mixed = match &self.blocks[l].mixer {
-                    Mixer::Full(attn) => {
-                        // Lent out for the step: `full_step` reads the rest
-                        // of `self` while it writes this.
-                        let mut cache = std::mem::replace(&mut self.kv[l], KvCache::new(2));
-                        let mut keys = self.index_keys[l].take();
-                        let out = self.full_step(attn, &h, &mut cache, &mut keys);
-                        self.kv[l] = cache;
-                        self.index_keys[l] = keys;
-                        out?
-                    }
-                    Mixer::Linear(net) => {
-                        let (out, state) = self.linear_step(net, &h, l)?;
-                        self.state[l] = Some(state);
-                        out
-                    }
-                };
-                x = match &share {
-                    None => (x + mixed)?,
-                    Some(share) => inject(&x, &mixed, share)?,
-                };
-
-                let b = &self.blocks[l];
-                let (h, share) = match &b.residual {
-                    Residual::Plain { mlp_norm, .. } => (crate::grad::rms_norm(&x, mlp_norm, spec.eps)?, None),
-                    Residual::Hyper { mlp, .. } => mlp.mix(&x, spec.eps)?,
-                };
-                let out = b.mlp.forward(&h, 1, spec.n_embd)?;
-                x = match &share {
-                    None => (x + out)?,
-                    Some(share) => inject(&x, &out, share)?,
-                };
-            }
-            self.pos += 1;
-
-            let h = match &self.streams {
-                None => crate::grad::rms_norm(&x, &self.final_norm, spec.eps)?,
-                Some((_, last)) => last.mix(&x, spec.eps)?.0,
-            };
-            let logits = self.head.forward(&h)?.to_dtype(DType::F32)?;
-            last = logits.flatten_all()?.to_vec1::<f32>()?;
+        // Every stream starts as the embedding.
+        if let Some((st, _)) = &self.streams {
+            x = x.repeat((1, st.hc))?;
         }
-        // Once for all the positions: each readback kept what failed.
+
+        for l in 0..self.blocks.len() {
+            let (h, share) = match &self.blocks[l].residual {
+                Residual::Plain { attn_norm, .. } => (crate::grad::rms_norm(&x, attn_norm, spec.eps)?, None),
+                Residual::Hyper { attn, ple, .. } => {
+                    if let (Some(ple), Some((st, _))) = (ple, &self.streams) {
+                        let state = self.ple[l].as_mut().ok_or("n-gram layer has no state")?;
+                        x = (&x + ple.step(st, &x, tokens, state, spec.eps)?)?;
+                    }
+                    attn.mix(&x, spec.eps)?
+                }
+            };
+            let mixed = match &self.blocks[l].mixer {
+                Mixer::Full(attn) => {
+                    // Lent out for the step: `full_step` reads the rest
+                    // of `self` while it writes this.
+                    let mut cache = std::mem::replace(&mut self.kv[l], KvCache::new(2));
+                    let mut keys = self.index_keys[l].take();
+                    let out = self.full_step(attn, &h, mask.as_ref(), &mut cache, &mut keys);
+                    self.kv[l] = cache;
+                    self.index_keys[l] = keys;
+                    out?
+                }
+                Mixer::Linear(net) => {
+                    let (out, state) = self.linear_step(net, &h, l)?;
+                    self.state[l] = Some(state);
+                    out
+                }
+            };
+            x = match &share {
+                None => (x + mixed)?,
+                Some(share) => inject(&x, &mixed, share)?,
+            };
+
+            let b = &self.blocks[l];
+            let (h, share) = match &b.residual {
+                Residual::Plain { mlp_norm, .. } => (crate::grad::rms_norm(&x, mlp_norm, spec.eps)?, None),
+                Residual::Hyper { mlp, .. } => mlp.mix(&x, spec.eps)?,
+            };
+            let out = b.mlp.forward(&h, m, spec.n_embd)?;
+            x = match &share {
+                None => (x + out)?,
+                Some(share) => inject(&x, &out, share)?,
+            };
+        }
+        self.pos += m;
+
+        let x = x.narrow(0, m - 1, 1)?;
+        let h = match &self.streams {
+            None => crate::grad::rms_norm(&x, &self.final_norm, spec.eps)?,
+            Some((_, last)) => last.mix(&x, spec.eps)?.0,
+        };
+        let logits = self.head.forward(&h)?.to_dtype(DType::F32)?;
+        let logits = logits.flatten_all()?.to_vec1::<f32>()?;
         report_failures(&self.device)?;
-        Ok(last)
+        Ok(logits)
     }
 
     /// Start every layer's state from nothing.
@@ -869,7 +982,7 @@ impl GpuQwen35 {
             self.ple[l] = match (&self.blocks[l].residual, &self.streams) {
                 (Residual::Hyper { ple: Some(_), .. }, Some((st, _))) => Some(PleState {
                     history: vec![st.eos; st.ngram - 1],
-                    window: Tensor::zeros((st.hc * self.spec.n_embd, st.ple_window()), DType::F32, &self.device)?,
+                    window: Tensor::zeros((st.ple_window(), st.hc * self.spec.n_embd), DType::F32, &self.device)?,
                 }),
                 _ => None,
             };
@@ -877,7 +990,7 @@ impl GpuQwen35 {
                 Kind::Full => None,
                 Kind::Linear => Some(State {
                     conv: Tensor::zeros(
-                        (d.conv_dim, d.conv - 1),
+                        (d.conv - 1, d.conv_dim),
                         self.dtype,
                         &self.device,
                     )?,
@@ -970,8 +1083,20 @@ impl Session for GpuQwen35 {
         if self.pos == 0 {
             self.reset_state()?;
         }
-        // A pool a call, so a pool a token: see `pooled`.
-        crate::common::pooled(|| self.run(tokens))
+        let mut logits = Vec::new();
+        let mut left = tokens;
+        while !left.is_empty() {
+            let (part, rest) = left.split_at(crate::model::next_pass(left.len()));
+            // A pool a call, so a pool a token: see `pooled`.
+            logits = crate::common::pooled(|| self.run(part))?;
+            left = rest;
+        }
+        Ok(logits)
+    }
+
+    /// As `forward` cuts, which is as the Llama family's does.
+    fn prefill_pass(&self, left: usize) -> usize {
+        crate::model::next_pass(left)
     }
 
     fn cached(&self) -> usize {
@@ -1029,14 +1154,19 @@ mod tests {
     /// A model small enough to build from random numbers, with both kinds of
     /// layer and every width a multiple of 32 so the quantisers will take it.
     ///
-    /// `next` picks the other family in this module: the same mixer with its
-    /// inputs fused one key head at a time, a mixture instead of an MLP, and
-    /// its decoder where every Llama keeps one. `tag` because these tests run
-    /// in parallel and would otherwise delete each other's checkpoints.
-    fn tiny_of(next: bool, tag: &str) -> (Spec, std::path::PathBuf) {
+    /// `Next` is the same mixer with its inputs fused one key head at a time,
+    /// a mixture instead of an MLP, and its decoder where every Llama keeps
+    /// one. `Exp` has the mixture, four streams, an n-gram layer and an
+    /// indexer that is over its budget from the tenth token. `tag` because
+    /// these tests run in parallel and would otherwise delete each other's
+    /// checkpoints.
+    fn tiny_of(family: Family, tag: &str) -> (Spec, std::path::PathBuf) {
+        let (next, exp) = (family == Family::Next, family == Family::Exp);
         let (e, hd, nh, nkv) = (64usize, 32usize, 4usize, 2usize);
         let (nk, nv, kh, vh, conv) = (2usize, 4usize, 32usize, 32usize, 4usize);
-        let (n_layer, vocab, inter) = (4usize, 64usize, 128usize);
+        // Five, so that the fourth, the one that attends, is not the last:
+        // what it gives every token but the final one would go unread.
+        let (n_layer, vocab, inter) = (5usize, 64usize, 128usize);
         let (n_experts, top_k, expert, shared) = (8usize, 2usize, 32usize, 32usize);
         let (key_dim, value_dim) = (nk * kh, nv * vh);
         let conv_dim = key_dim * 2 + value_dim;
@@ -1044,7 +1174,7 @@ mod tests {
             .map(|i| if (i + 1) % 4 == 0 { "full_attention" } else { "linear_attention" })
             .collect();
 
-        let config = match next {
+        let mut config = match next {
             true => serde_json::json!({
                 "model_type": "qwen3_next",
                 "num_hidden_layers": n_layer,
@@ -1054,7 +1184,7 @@ mod tests {
                 "hidden_size": e,
                 "intermediate_size": inter,
                 "vocab_size": vocab,
-                "max_position_embeddings": 64,
+                "max_position_embeddings": 256,
                 "rms_norm_eps": 1e-6,
                 "rope_theta": 1000000.0,
                 "partial_rotary_factor": 0.5,
@@ -1083,7 +1213,7 @@ mod tests {
                     "hidden_size": e,
                     "intermediate_size": inter,
                     "vocab_size": vocab,
-                    "max_position_embeddings": 64,
+                    "max_position_embeddings": 256,
                     "rms_norm_eps": 1e-6,
                     "tie_word_embeddings": false,
                     "layer_types": kinds,
@@ -1100,6 +1230,29 @@ mod tests {
                 },
             }),
         };
+        let (hc, low, ple_dim, index_heads, index_dim) = (4usize, 32usize, 64usize, 2usize, 32usize);
+        if exp {
+            config["model_type"] = "qwen4_moe".into();
+            let more = serde_json::json!({
+                "num_experts": n_experts,
+                "num_experts_per_tok": top_k,
+                "moe_intermediate_size": expert,
+                "shared_expert_intermediate_size": shared,
+                "norm_topk_prob": true,
+                "hc_count": hc,
+                "hc_lowrank": low,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": ple_dim,
+                "ngram_vocab_size_base": 50,
+                "eos_token_id": 5,
+                "indexer_n_heads": index_heads,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": index_dim,
+                "indexer_budget": 8,
+                "indexer_compress_ratio": 2,
+            });
+            config["text_config"].as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        }
         let spec = Spec::from_config(Json::new(config)).unwrap();
 
         let d = Device::Cpu;
@@ -1112,13 +1265,45 @@ mod tests {
 
         let mut t: HashMap<String, Tensor> = HashMap::new();
         t.insert(format!("{root}.embed_tokens.weight"), rand(vocab, e));
-        t.insert(format!("{root}.norm.weight"), vec1(e));
         t.insert("lm_head.weight".into(), rand(vocab, e));
+        let hyper = |t: &mut HashMap<String, Tensor>, p: String, combine: bool| {
+            t.insert(format!("{p}.hc_norm.weight"), vec1(hc * e));
+            t.insert(format!("{p}.input_mix_weight_down.weight"), rand(low, hc * e));
+            t.insert(format!("{p}.input_mix_weight_up.weight"), rand(hc * e, low));
+            if combine {
+                t.insert(format!("{p}.block_inject_weight.weight"), rand(hc, hc * e));
+            }
+        };
+        match exp {
+            true => hyper(&mut t, format!("{root}.hyper_connection_mixer"), false),
+            false => _ = t.insert(format!("{root}.norm.weight"), vec1(e)),
+        }
         for (i, kind) in kinds.iter().enumerate() {
             let p = format!("{root}.layers.{i}");
-            t.insert(format!("{p}.input_layernorm.weight"), vec1(e));
-            t.insert(format!("{p}.post_attention_layernorm.weight"), vec1(e));
-            match next {
+            match exp {
+                true => {
+                    hyper(&mut t, format!("{p}.attn_hyper_connection"), true);
+                    hyper(&mut t, format!("{p}.mlp_hyper_connection"), true);
+                }
+                false => {
+                    t.insert(format!("{p}.input_layernorm.weight"), vec1(e));
+                    t.insert(format!("{p}.post_attention_layernorm.weight"), vec1(e));
+                }
+            }
+            if exp && i == 1 {
+                let st = Streams::read(&spec.config, &spec).unwrap().unwrap();
+                let (heads, ple) = (st.heads(0), format!("{p}.ple"));
+                let rows = heads.iter().map(|h| h.0 as usize).sum();
+                let table = Tensor::randn(0f32, 1f32, (rows, ple_dim / heads.len()), &d).unwrap();
+                t.insert(format!("{ple}.ple_embedding.ngram_embedding.weight"), table);
+                t.insert(format!("{ple}.key_proj.weight"), rand(hc * e, ple_dim));
+                t.insert(format!("{ple}.value_proj.weight"), rand(e, ple_dim));
+                t.insert(format!("{ple}.conv1d.weight"), Tensor::randn(0f32, 0.5f32, (hc * e, st.ple_kernel), &d).unwrap());
+                for norm in ["norm_key", "norm_query", "norm_conv"] {
+                    t.insert(format!("{ple}.{norm}.weight"), vec1(hc * e));
+                }
+            }
+            match next || exp {
                 false => {
                     t.insert(format!("{p}.mlp.gate_proj.weight"), rand(inter, e));
                     t.insert(format!("{p}.mlp.up_proj.weight"), rand(inter, e));
@@ -1148,6 +1333,11 @@ mod tests {
                     t.insert(format!("{q}.o_proj.weight"), rand(e, nh * hd));
                     t.insert(format!("{q}.q_norm.weight"), vec1(hd));
                     t.insert(format!("{q}.k_norm.weight"), vec1(hd));
+                    if exp {
+                        t.insert(format!("{q}.indexer.index_qk_proj.weight"), rand((index_heads + 1) * index_dim, e));
+                        t.insert(format!("{q}.indexer.q_layernorm.weight"), vec1(index_dim));
+                        t.insert(format!("{q}.indexer.k_layernorm.weight"), vec1(index_dim));
+                    }
                 }
                 _ => {
                     let q = format!("{p}.linear_attn");
@@ -1167,7 +1357,9 @@ mod tests {
                         }
                     }
                     t.insert(format!("{q}.conv1d.weight"), rand(conv_dim, conv));
-                    t.insert(format!("{q}.dt_bias"), vec1(nv));
+                    // A state that fades by a twentieth a token, as a
+                    // trained one does, and not by half.
+                    t.insert(format!("{q}.dt_bias"), (vec1(nv) - 3.0).unwrap());
                     t.insert(format!("{q}.A_log"), vec1(nv));
                     t.insert(format!("{q}.norm.weight"), Tensor::ones(vh, DType::F32, &d).unwrap());
                     t.insert(format!("{q}.out_proj.weight"), rand(e, value_dim));
@@ -1182,12 +1374,12 @@ mod tests {
     }
 
     fn tiny(tag: &str) -> (Spec, std::path::PathBuf) {
-        tiny_of(false, tag)
+        tiny_of(Family::Qwen35, tag)
     }
 
     /// The same widths, run against the CPU engine on every device there is.
     fn both_backends_agree(spec: &Spec, path: &std::path::Path, what: &str) {
-        let tokens = [3u32, 17, 8, 31, 4];
+        let tokens = [3u32, 17, 8, 31, 4, 5, 9, 61, 22, 40, 2, 33, 12, 7];
         let mut cache = kvad::model::KvCache::new(spec);
         let ckpt = kvad::weights::Checkpoint::open(std::slice::from_ref(&path.to_path_buf()))
             .unwrap();
@@ -1238,9 +1430,115 @@ mod tests {
     /// family adds that is easy to get silently backwards.
     #[test]
     fn the_next_spelling_agrees_with_the_cpu_engine() {
-        let (spec, path) = tiny_of(true, "next");
+        let (spec, path) = tiny_of(Family::Next, "next");
         both_backends_agree(&spec, &path, "Qwen3-Next");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Qwen4's streams, n-grams and block selection, over a prompt long
+    /// enough to be past the indexer's budget.
+    #[test]
+    fn qwen4_agrees_with_the_cpu_engine() {
+        let (spec, path) = tiny_of(Family::Exp, "exp");
+        both_backends_agree(&spec, &path, "Qwen4");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// How a prompt is cut into passes is nobody's business but the clock's.
+    ///
+    /// A token at a time is the recurrence as it is written, one query with
+    /// nothing to mask and the indexer's picks gathered; a pass of several is
+    /// [`delta_rule`]'s triangles, a causal mask or one row of a mask a
+    /// query, and rows grouped by expert. The cuts are the widths where one of
+    /// those changes hands: Metal's attention kernel takes 32s and no
+    /// other width, and a solve is 64 tokens. Then one more token, which reads
+    /// what the passes left behind.
+    #[test]
+    fn a_prompt_reads_the_same_however_it_is_cut() {
+        let tokens: Vec<u32> = (0..151u32).map(|i| (i * i * 7 + i * 13 + 3) % 64).collect();
+        assert!(tokens[..150].contains(&5), "no EOS for an n-gram to stop at");
+        let (last, prompt) = tokens.split_last().unwrap();
+        let mut devices = vec![Device::Cpu];
+        if let Ok(m) = Device::new_metal(0) {
+            devices.push(m);
+        }
+        for family in [Family::Qwen35, Family::Next, Family::Exp] {
+            let (spec, path) = tiny_of(family, &format!("cut-{family:?}"));
+            for dev in &devices {
+                let mut gpu =
+                    GpuQwen35::load(std::slice::from_ref(&path), spec.clone(), DType::F32, None, dev.clone(), &Vault::off()).unwrap();
+                let mut read = |cuts: &[usize]| {
+                    assert_eq!(cuts.iter().sum::<usize>(), prompt.len());
+                    gpu.reset_state().unwrap();
+                    let (mut at, mut logits) = (0, Vec::new());
+                    for &m in cuts {
+                        logits = gpu.run(&prompt[at..at + m]).unwrap();
+                        at += m;
+                    }
+                    (logits, gpu.run(&[*last]).unwrap())
+                };
+                let want = read(&[1; 150]);
+                for cuts in [&[150][..], &[22, 128], &[64, 64, 22], &[1, 2, 3, 31, 32, 33, 48], &[7, 1, 65, 77]] {
+                    let got = read(cuts);
+                    let off = relative(&got.0, &want.0).max(relative(&got.1, &want.1));
+                    assert!(off < 2e-5, "{family:?} on {dev:?} read as {cuts:?} is {off:e} from a token at a time");
+                }
+                gpu.truncate(0).unwrap();
+                let off = relative(&gpu.forward(prompt).unwrap(), &want.0);
+                assert!(off < 2e-5, "{family:?} on {dev:?} as `forward` cuts it is {off:e} from a token at a time");
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// The triangles against the loop they replace, in f64 arithmetic written
+    /// out: at widths on and between the powers of two, and with the decays a
+    /// solve could go wrong on — none at all, and one that forgets everything.
+    #[test]
+    fn the_delta_rule_solved_is_the_delta_rule() {
+        let (nv, kh, vh) = (3usize, 8usize, 5usize);
+        let mut devices = vec![Device::Cpu];
+        if let Ok(m) = Device::new_metal(0) {
+            devices.push(m);
+        }
+        for dev in &devices {
+            let tri = Triangles::new(dev).unwrap();
+            for m in [1usize, 2, 3, 8, 31, 33, 63, 64] {
+                for forget in [0.0f32, -0.05, f32::NEG_INFINITY] {
+                    let rand = |shape: &[usize]| Tensor::randn(0f32, 1f32, shape, dev).unwrap();
+                    let s = rand(&[nv, kh, vh]);
+                    let k = GpuQwen35::l2(&rand(&[nv, m, kh])).unwrap();
+                    let (q, v) = (rand(&[nv, m, kh]), rand(&[nv, m, vh]));
+                    let beta = ops::sigmoid(&(rand(&[nv, m]) * 4.0).unwrap()).unwrap();
+                    // Every third token of them, and the rest keep it all.
+                    let g: Vec<f32> = (0..nv * m).map(|i| if i % 3 == 1 { forget } else { 0.0 }).collect();
+                    let g = Tensor::from_vec(g, (nv, m), dev).unwrap();
+                    let (y, after) = delta_rule(&s, &q, &k, &v, &beta, &g, &tri).unwrap();
+
+                    let flat = |t: &Tensor| -> Vec<f64> {
+                        t.flatten_all().unwrap().to_vec1::<f32>().unwrap().into_iter().map(f64::from).collect()
+                    };
+                    let (mut want_s, mut want_y) = (flat(&s), vec![0.0; nv * m * vh]);
+                    let (q, k, v, beta, g) = (flat(&q), flat(&k), flat(&v), flat(&beta), flat(&g));
+                    for h in 0..nv {
+                        for t in 0..m {
+                            let (row, s) = (h * m + t, &mut want_s[h * kh * vh..(h + 1) * kh * vh]);
+                            s.iter_mut().for_each(|x| *x *= g[row].exp());
+                            for c in 0..vh {
+                                let held: f64 = (0..kh).map(|i| s[i * vh + c] * k[row * kh + i]).sum();
+                                let delta = (v[row * vh + c] - held) * beta[row];
+                                (0..kh).for_each(|i| s[i * vh + c] += k[row * kh + i] * delta);
+                                want_y[row * vh + c] = (0..kh).map(|i| s[i * vh + c] * q[row * kh + i]).sum();
+                            }
+                        }
+                    }
+                    for (got, want, what) in [(flat(&y), want_y, "y"), (flat(&after), want_s, "S")] {
+                        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                        assert!(worst < 3e-5, "{what} on {dev:?}, {m} tokens, forgetting {forget}: off by {worst:e}");
+                    }
+                }
+            }
+        }
     }
 
     /// The refusal, on the backend that is the first to need it.
@@ -1278,8 +1576,8 @@ mod tests {
         if let Ok(m) = Device::new_metal(0) {
             devices.push(m);
         }
-        for next in [false, true] {
-            let (spec, path) = tiny_of(next, &format!("state-width-{next}"));
+        for family in [Family::Qwen35, Family::Next] {
+            let (spec, path) = tiny_of(family, &format!("state-width-{family:?}"));
             for dev in &devices {
                 for (dtype, quant, pinned) in
                     [(DType::F32, None, 4), (DType::BF16, None, 2), (DType::F32, Some(GgmlDType::Q8_0), 4)]
@@ -1315,7 +1613,7 @@ mod tests {
     /// family's is: see `model::tests::check_kv_width`.
     #[test]
     fn the_cache_is_as_wide_as_admission_charges() {
-        let (spec, path) = tiny_of(false, "kv-width");
+        let (spec, path) = tiny_of(Family::Qwen35, "kv-width");
         crate::model::tests::check_kv_width(spec.arch, 2, &|dtype, quant, dev| {
             Box::new(GpuQwen35::load(std::slice::from_ref(&path), spec.clone(), dtype, quant, dev, &Vault::off()).unwrap())
         });
@@ -1343,7 +1641,8 @@ mod tests {
         (d / want.iter().map(|b| b * b).sum::<f32>()).sqrt()
     }
 
-    /// Every position, a token at a time, in f32 on the host and on Metal.
+    /// Every position, a token at a time and in one pass, in f32 on the host
+    /// and on Metal.
     #[test]
     #[ignore = "needs KVAD_QWEN4_FIXTURES from scripts/qwen4-exp-fixtures.py"]
     fn qwen4_exp_agrees_with_transformers() {
@@ -1361,6 +1660,15 @@ mod tests {
                 let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 let scale = want.iter().map(|x| x.abs()).fold(1f32, f32::max);
                 assert!(worst < 1e-3 * scale, "{where_}, position {i}: off by {worst} (scale {scale})");
+            }
+            // And again with everything up to each position read in one pass.
+            for i in 0..tokens.len() {
+                gpu.reset_state().unwrap();
+                let got = gpu.run(&tokens[..=i]).unwrap();
+                let want = &want[i * vocab..(i + 1) * vocab];
+                let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                let scale = want.iter().map(|x| x.abs()).fold(1f32, f32::max);
+                assert!(worst < 1e-3 * scale, "{where_}, position {i} in one pass: off by {worst} (scale {scale})");
             }
         }
     }

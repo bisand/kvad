@@ -30,7 +30,7 @@
 //! renormalised top-k have one implementation rather than two that must be
 //! kept level with each other.
 
-use crate::common::{Loader, Proj, Reader, Stored};
+use crate::common::{Loader, Proj, Reader, Stack, Stored};
 use crate::fused;
 use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{DType, Tensor};
@@ -63,11 +63,10 @@ impl Ffn {
         })
     }
 
-    /// One expert out of a packed stack: `gate_up` is `[2 × width, e]`,
-    /// gate rows first, and `down` is `[e, width]` — the slices of
-    /// `experts.gate_up_proj` and `experts.down_proj` for this expert.
-    pub(crate) fn packed(ld: &Loader, gate_up: &Tensor, down: &Tensor, width: usize) -> Res<Self> {
-        Ok(Ffn { gate_up: ld.proj_of(gate_up)?, down: ld.proj_of(down)?, width })
+    /// Expert `x` out of packed stacks: its slice of `gate_up` is
+    /// `[2 × width, e]`, gate rows first, and of `down` `[e, width]`.
+    pub(crate) fn packed(ld: &Loader, gate_up: &Stack, down: &Stack, x: usize, width: usize) -> Res<Self> {
+        Ok(Ffn { gate_up: ld.proj_of(gate_up, x)?, down: ld.proj_of(down, x)?, width })
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
@@ -164,14 +163,15 @@ impl Moe {
                 .transpose()?,
             // One matrix per expert, or Qwen3.8-Flash-Next's two stacks of
             // all of them.
-            experts: match vb.try_get((router.n_experts, 2 * width, e), "experts.gate_up_proj") {
+            experts: match Stack::find(vb, "experts.gate_up_proj", (router.n_experts, 2 * width, e)) {
                 None => (0..router.n_experts)
                     .map(|x| Ffn::load(ld, &vb.pp(format!("experts.{x}")), e, width))
                     .collect::<Res<Vec<_>>>()?,
                 Some(gate_up) => {
-                    let down = vb.get((router.n_experts, e, width), "experts.down_proj")?;
+                    let down = Stack::find(vb, "experts.down_proj", (router.n_experts, e, width))
+                        .ok_or("the checkpoint has experts.gate_up_proj and no experts.down_proj")?;
                     (0..router.n_experts)
-                        .map(|x| Ffn::packed(ld, &gate_up.get(x)?, &down.get(x)?, width))
+                        .map(|x| Ffn::packed(ld, &gate_up, &down, x, width))
                         .collect::<Res<Vec<_>>>()?
                 }
             },

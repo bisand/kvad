@@ -596,17 +596,7 @@ impl<'a> Live<'a> {
         if self.ckpt.resolve(name).is_some() {
             return Ok(None);
         }
-        let Some(stem) = name.strip_suffix(".weight") else { return Ok(None) };
-        let Some((experts, part)) = stem.rsplit_once('.') else { return Ok(None) };
-        let Some((layer, n)) = experts.rsplit_once('.') else { return Ok(None) };
-        let (Ok(n), true) = (n.parse::<usize>(), layer.ends_with(".experts")) else { return Ok(None) };
-        // `(stack, band, bands)`: gate and up are the two halves of one.
-        let (stack, band, bands) = match part {
-            "gate_proj" => ("gate_up_proj", 0, 2),
-            "up_proj" => ("gate_up_proj", 1, 2),
-            "down_proj" => ("down_proj", 0, 1),
-            _ => return Ok(None),
-        };
+        let Some(Packed { layer, n, stack, band, bands }) = Packed::of(name) else { return Ok(None) };
         let Some(key) = self.ckpt.resolve(&format!("{layer}.{stack}")).map(str::to_string) else { return Ok(None) };
         self.audit.saw(&key);
         self.ckpt.stacked(&key, n, band, bands)
@@ -685,6 +675,35 @@ impl Source for Live<'_> {
 
     fn files(&self) -> Vec<PathBuf> {
         self.ckpt.paths().to_vec()
+    }
+}
+
+/// Where a packed checkpoint keeps one expert's matrix: band `band` of
+/// `bands` in row `n` of `{layer}.{stack}`. See [`Live::packed`].
+struct Packed<'a> {
+    layer: &'a str,
+    n: usize,
+    stack: &'static str,
+    band: usize,
+    bands: usize,
+}
+
+impl Packed<'_> {
+    /// `None` for a name that is not one expert's matrix.
+    fn of(name: &str) -> Option<Packed<'_>> {
+        let (experts, part) = name.strip_suffix(".weight")?.rsplit_once('.')?;
+        let (layer, n) = experts.rsplit_once('.')?;
+        if !layer.ends_with(".experts") {
+            return None;
+        }
+        // Gate and up are the two halves of one stack.
+        let (stack, band, bands) = match part {
+            "gate_proj" => ("gate_up_proj", 0, 2),
+            "up_proj" => ("gate_up_proj", 1, 2),
+            "down_proj" => ("down_proj", 0, 1),
+            _ => return None,
+        };
+        Some(Packed { layer, n: n.parse().ok()?, stack, band, bands })
     }
 }
 
@@ -821,7 +840,11 @@ impl Mapped {
     ///
     /// For a LittleBit weight that is not `name` at all — the checkpoint has no
     /// such tensor — but the factors under its stem, as [`Live`] recorded them.
+    /// Nor for an expert cut out of a packed stack, which is a read of the stack.
     fn saw_weight(&self, name: &str, w: &Weight) {
+        if let Some(Packed { layer, stack, .. }) = Packed::of(name) {
+            self.audit.saw(&format!("{layer}.{stack}"));
+        }
         match name.strip_suffix(".weight") {
             Some(stem) if w.is_factored() => self.audit.saw_under(&format!("{stem}.")),
             _ => self.audit.saw(name),
@@ -2084,6 +2107,33 @@ mod tests {
         fresh.vector("layers.0.input_layernorm.weight").unwrap();
         fresh.skip("lm_head.weight");
         assert_eq!(fresh.unread().len(), 2);
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Qwen4 packs a layer's experts into two stacks and names its layers
+    /// under `language_model.`. Reading the experts reads the stacks, so the
+    /// cache is not stale, and the expert cache finds them.
+    #[test]
+    fn a_cache_of_packed_experts_is_not_stale_and_feeds_the_expert_cache() {
+        let path = tmp("packed-experts");
+        let mut w = Writer::create(&path).unwrap();
+        let names: Vec<String> = (0..2)
+            .flat_map(|e| ["gate", "up", "down"].map(|p| format!("language_model.layers.0.mlp.experts.{e}.{p}_proj.weight")))
+            .collect();
+        for name in &names {
+            w.put_weight(name, &Weight::quantize(Tensor::new(32, 32, vec![0.5; 32 * 32]), Precision::Q8)).unwrap();
+        }
+        let stacks = ["down_proj", "gate_up_proj"].map(|s| format!("model.language_model.layers.0.mlp.experts.{s}"));
+        w.finish(stamped(header("r", &[], &spec(), Precision::Q8).unwrap(), &[&stacks[0], &stacks[1]])).unwrap();
+
+        let cache = Mapped::open(&path, "r", &[], &spec(), Precision::Q8).unwrap().unwrap();
+        assert_eq!(cache.unread(), stacks);
+        assert!(cache.hold_experts(1, 1).unwrap(), "no experts found in the cache file");
+        for name in &names {
+            cache.matrix(name).unwrap();
+        }
+        assert!(cache.unread().is_empty(), "left over: {:?}", cache.unread());
 
         std::fs::remove_file(&path).unwrap();
     }

@@ -1274,6 +1274,10 @@ mod tests {
         // DeepSeek is its own module now, and answers to its own names.
         assert!(Arch::from_model_type("deepseek_v2").unwrap().is("deepseek_v2"));
         assert!(Arch::from_model_type("DeepseekV3ForCausalLM").unwrap().is("deepseek_v3"));
+        // Qwen4 under its three names: the preview, the mixture, the dense.
+        for t in ["qwen4_exp", "qwen4_moe", "qwen4", "Qwen4MoeForCausalLM"] {
+            assert!(Arch::from_model_type(t).is_some_and(|a| a.is("qwen4_exp")), "{t}");
+        }
 
         for t in ["qwen3_5_moe", "qwen2_moe", "smollm3", "deepseek_v4", "gemma2", "phi3"] {
             assert_eq!(Arch::from_model_type(t), None, "claimed to run `{t}`");

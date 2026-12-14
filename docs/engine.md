@@ -408,6 +408,41 @@ no longer does (see [the first load](#the-first-load-no-longer-holds-the-model))
 What is left is disk: with the checkpoint and its cache side by side it wants
 about 440 GB, and this machine had 337 GiB free.
 
+### Qwen4 is that model, released
+
+`qwen4_moe` — Qwen4-35B-A3B — is `qwen4_exp` under its released name:
+transformers' classes for the two differ in docstrings, and the checkpoints
+name their tensors alike. So it is a second string in `model_types` and no new
+arithmetic. `qwen4`, the dense one, drops the mixture and the n-gram table;
+transformers has its class and nobody has published its weights. The fixture
+script builds all three (`--arch`), and both backends agree with each.
+
+What was new was everything around the model:
+
+- **The tokenizer is a directory down.** The repo's root holds a tokenizer and
+  a chat format written in Python; `tokenizer.json` and the Jinja template are
+  under `tokenizer-compat/`, and Kvad reads them there.
+- **The prompt opens the reasoning.** It ends in `<think>`, so the reply starts
+  inside the trace and never says so. The engine now sends the tag itself when
+  the prompt wrote it, which Qwen3.5's does too.
+- **Tool calls are not JSON.** They are `<function=…>` and `<parameter=…>`, the
+  format Qwen3.5 and Coder-Next also use, with values as bare text; the tool's
+  schema says which of them are numbers.
+- **`tojson` was not Python's.** The template engine's filter wrote
+  `{"a":1}` and `\u0027` where transformers writes `{"a": 1}` and `'`. That
+  was true of every model offered tools, and is fixed for every model.
+
+[`scripts/qwen4-chat-fixtures.py`](../scripts/qwen4-chat-fixtures.py) renders
+the template with transformers, and `cargo test` holds Kvad to the same bytes.
+The message text is still tokenised with the markers in it recognised, where
+Qwen's own tokenizer treats a user's `<think>` as ordinary text.
+
+One thing the fixture found is about fixtures: block scores pass a ReLU, so two
+blocks can tie at exactly 0, and dense Qwen4 under seed 0 did. Which of them is
+kept is then up to `topk`, and the two engines disagreed by 0.25 about nothing.
+
+Not measured: the published checkpoint, 114 GB.
+
 ## Mamba, and a fixture the reference wrote
 
 `nemotron_h` (NVIDIA's Nemotron-H and Nemotron 3, and Munin 2.0 built on the

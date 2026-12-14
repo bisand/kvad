@@ -17,6 +17,9 @@
 //! /tmp/qwen4-venv/bin/python scripts/qwen4-exp-fixtures.py --out /tmp/qwen4-fx
 //! KVAD_QWEN4_FIXTURES=/tmp/qwen4-fx cargo test --release -p kvad --test qwen4_exp -- --ignored
 //! ```
+//!
+//! The same with `--arch qwen4_moe` and `--arch qwen4` for the released Qwen4
+//! and its dense sibling.
 
 use kvad::model::qwen3_5::Streams;
 use kvad::model::{KvCache, Spec, Transformer};
@@ -31,6 +34,22 @@ fn fixtures() -> PathBuf {
 
 fn spec() -> Spec {
     Spec::from_json(&fixtures().join("config.json")).unwrap()
+}
+
+/// Qwen4-35B-A3B's own `config.json`, and the hash constants its checkpoint
+/// states: read here from the Hub's copy of the file, so that the derivation
+/// is held to the real model without its 114 GB.
+#[test]
+fn the_published_config_gives_the_published_hash() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/qwen4/config.json");
+    let spec = Spec::from_json(path.as_ref()).unwrap();
+    assert!(spec.arch.is("qwen4_exp"));
+    assert_eq!((spec.n_layer, spec.n_embd, spec.vocab_size), (40, 2048, 248320));
+    let streams = Streams::read(&spec.config, &spec).unwrap().unwrap();
+    assert_eq!(streams.indexer, Some((4, 128, 2048, 4)));
+    let heads = streams.heads(0);
+    assert_eq!((heads.len(), heads[0], heads[15]), (16, (10000019, 0), (10000339, 150002747)));
+    assert_eq!(streams.multipliers(0), [23703573157769, 20109073645365, 8052911324071]);
 }
 
 /// The prompt, and transformers' logits at each of its positions.
@@ -94,6 +113,9 @@ fn q8_is_near_transformers() {
 fn the_derived_hash_constants_are_the_checkpoints() {
     let spec = spec();
     let streams = Streams::read(&spec.config, &spec).unwrap().unwrap();
+    if streams.ple_layers.is_empty() {
+        return; // dense Qwen4 has no n-gram layer
+    }
     let ckpt = Checkpoint::open(&[fixtures().join("model.safetensors")]).unwrap();
     let int64 = |name: &str| -> Vec<u64> {
         let (_, w) = ckpt.read_words(&format!("model.language_model.layers.1.ple.ple_embedding.{name}")).unwrap().unwrap();

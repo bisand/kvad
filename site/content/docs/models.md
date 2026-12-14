@@ -42,8 +42,9 @@ kvad arch
 | `deepseek_v3` | DeepSeek V3/R1: 256 experts in 8 groups |
 | `qwen3_5` | Qwen3.5/3.8: gated delta net with gated attention |
 | `qwen3_next` | Qwen3-Next and Coder-Next |
+| `qwen4_exp` | Qwen4 and Qwen3.8-Flash-Next, text only |
 
-All six run on the CPU. The GPU runs five of them; `deepseek_v3` is CPU only.
+All seven run on the CPU. The GPU runs six of them; `deepseek_v3` is CPU only.
 
 ## Backends
 

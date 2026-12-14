@@ -164,6 +164,9 @@ impl Reads {
     /// `num_experts_per_tok` is the mark of a mixture, and the one key
     /// every family's trimmed config was seen to keep.
     pub fn of(config: Option<&serde_json::Value>) -> Reads {
+        // A multimodal checkpoint's text model, Qwen4's included, is a level
+        // down.
+        let config = config.map(|c| c.get("text_config").unwrap_or(c));
         let num = |k: &str| config?.get(k)?.as_u64().filter(|&n| n > 0);
         let Some(top_k) = num("num_experts_per_tok") else { return Reads::Everything };
         match ["n_routed_experts", "num_experts", "num_local_experts"].iter().find_map(|k| num(k)) {
@@ -248,10 +251,20 @@ fn from_disk(needs: u64, has: u64, reads: Reads) -> Option<u64> {
 /// weights to an `i32`. One wrong number here becomes a wrong memory
 /// estimate, a wrong precision and a wrong badge, and none of those are
 /// worth having in place of "unknown".
+///
+/// Qwen4's n-gram table is left out: 20 of the 35B model's 57 billion
+/// numbers, never loaded or quantised but read a row at a time from the file
+/// (see [`crate::weights::Table`]), so no memory estimate should have them.
 fn local_params(dir: &Path, config: Option<&serde_json::Value>, packed: bool) -> Option<u64> {
     if packed {
         return None;
     }
+    let table = config.and_then(|c| {
+        let c = c.get("text_config").unwrap_or(c);
+        let layers = c.get("ple_layer_ids")?.as_array()?.len() as u64;
+        Some(layers * c.get("ngram_vocab_size_base")?.as_u64()? * c.get("ple_embed_dim")?.as_u64()?)
+    });
+    let table = table.unwrap_or(0);
     // A quantised checkpoint has no single width to divide by. An fp8 one
     // holds its big matrices at a byte a weight, its norms and embeddings at
     // bf16, and an f32 scale for every block on top -- and its `torch_dtype`
@@ -260,7 +273,7 @@ fn local_params(dir: &Path, config: Option<&serde_json::Value>, packed: bool) ->
     // Qwen3-0.6B-FP8 a 1.06B model against the same weights' 0.75B in bf16.
     // So this one counts instead of dividing.
     if config.and_then(|c| c.get("quantization_config")).is_some() {
-        return header_params(dir);
+        return Some(header_params(dir)?.saturating_sub(table));
     }
     // `torch_dtype` spells these differently from the Hub API's `safetensors`
     // block, which is why this is not `dtype_bytes`. Absent, assume the
@@ -272,7 +285,7 @@ fn local_params(dir: &Path, config: Option<&serde_json::Value>, packed: bool) ->
         Some("float8_e4m3fn" | "float8_e5m2" | "int8" | "uint8") => 1,
         _ => 2,
     };
-    Some(index_bytes(dir)? / width)
+    Some((index_bytes(dir)? / width).saturating_sub(table))
 }
 
 /// Parameters in a checkpoint, counted from the shapes its safetensors
@@ -334,7 +347,9 @@ fn index_bytes(dir: &Path) -> Option<u64> {
             .ok()?
             .get("metadata")?
             .get("total_size")?
-            .as_u64(),
+            // Not `as_u64`: Qwen4's says `113646523896.0`.
+            .as_f64()
+            .map(|n| n as u64),
         None => Some(std::fs::metadata(model_file(dir, "model.safetensors")?).ok()?.len()),
     }
 }
@@ -1678,6 +1693,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Qwen4-35B-A3B's index says 113.6 GB, and 41 of those are a table that
+    /// is never loaded. What is left is the 35B of its name, a vision tower
+    /// and a prediction head.
+    #[test]
+    fn qwen4s_table_is_not_counted_as_memory() {
+        let dir = std::env::temp_dir().join(format!("kvad-qwen4-params-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":113646523896.0},"weight_map":{}}"#,
+        )
+        .unwrap();
+        let config = serde_json::from_str(include_str!("../tests/qwen4/config.json")).unwrap();
+        let params = local_params(&dir, Some(&config), false);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(params, Some(113_646_523_896 / 2 - 20_480_000_000));
+    }
+
     /// ucbye/Qwen3-Coder-Next-NVFP4-GB10 has no `safetensors` block at all,
     /// and passed as runnable until the config was consulted too.
     #[test]
@@ -1787,6 +1820,8 @@ mod tests {
         let deepseek = Reads::of(Some(&cfg(r#"{"n_routed_experts":64,"num_experts_per_tok":6}"#)));
         assert_eq!(deepseek, Reads::Share(6.0 / 64.0));
         let mixtral = Reads::of(Some(&cfg(r#"{"num_local_experts":8,"num_experts_per_tok":2}"#)));
+        let qwen4 = Reads::of(Some(&cfg(include_str!("../tests/qwen4/config.json"))));
+        assert_eq!(qwen4, Reads::Share(8.0 / 256.0));
 
         // Measured at 10.7 tok/s through plain mmap.
         let b = from_disk(Q4.weight_bytes(81_324_862_720), has, next).unwrap();

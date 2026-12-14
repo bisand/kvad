@@ -348,6 +348,16 @@ impl Llm {
         }
     }
 
+    /// Whether `prompt`, from [`Llm::encode_chat`], ends with a reasoning
+    /// trace already opened.
+    ///
+    /// Qwen3 writes `<think>` itself; the templates of Qwen3.5 and Qwen4 write
+    /// it at the end of the prompt, so the reply starts inside the trace and
+    /// the tag [`Thinking`](crate::chat::Thinking) looks for never arrives.
+    pub fn opens_trace(&self, prompt: &[u32]) -> bool {
+        opens_trace(&self.tokenizer, prompt)
+    }
+
     /// Whether this model's template can be told about tools at all.
     ///
     /// False for every base model, which has no template, and for the
@@ -1115,11 +1125,34 @@ fn new_text<'a>(text: &'a str, previous: &str) -> &'a str {
     ""
 }
 
+fn opens_trace(tokenizer: &Tokenizer, prompt: &[u32]) -> bool {
+    let Some(open) = tokenizer.token_to_id(crate::chat::OPEN) else { return false };
+    let after = prompt.iter().rposition(|&id| id == open).map(|at| &prompt[at + 1..]);
+    // With special tokens kept: `</think>` may be one, and closes it.
+    after.is_some_and(|rest| tokenizer.decode(rest, false).is_ok_and(|s| s.trim().is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{added, finished, new_text, Llm, WINDOW};
+    use super::{added, finished, new_text, opens_trace, Llm, WINDOW};
     use nervus::rng::Rng;
     use tokenizers::Tokenizer;
+
+    /// Open at the end of the prompt (Qwen4), open with a newline after it
+    /// (Qwen3.5), closed at once (thinking off), and never opened (Qwen3).
+    #[test]
+    fn a_trace_the_prompt_opens_is_seen() {
+        let vocab = serde_json::json!({ "hi": 0, "\n": 1, "<think>": 2, "</think>": 3 });
+        let tok = serde_json::json!({
+            "version": "1.0", "added_tokens": [], "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "hi" },
+        });
+        let tok = Tokenizer::from_bytes(tok.to_string()).unwrap();
+        assert!(opens_trace(&tok, &[0, 2]));
+        assert!(opens_trace(&tok, &[0, 2, 1]));
+        assert!(!opens_trace(&tok, &[0, 2, 3]));
+        assert!(!opens_trace(&tok, &[2, 0, 3, 0]));
+        assert!(!opens_trace(&tok, &[0]));
+    }
 
     #[test]
     fn new_text_is_what_the_last_token_added() {

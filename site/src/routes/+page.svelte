@@ -200,7 +200,7 @@
       <h3>Language</h3>
       <p>
         Six architectures, loaded straight from Hugging Face safetensors: the Llama family (Llama,
-        Mistral, Qwen 2 to 3, SmolLM2), DeepSeek V2 and V3, Qwen3.5 and Qwen3-Next, and GPT-2.
+        Mistral, Qwen 2 to 3, SmolLM2), DeepSeek V2 and V3, Qwen3.5, Qwen3-Next and Qwen4, and GPT-2.
       </p>
       <p>On the CPU or on Metal, at f32, bf16, q8 or q4, with a KV cache that survives between turns.</p>
       <a class="more" href="/docs/models/">Models and backends <span aria-hidden="true">→</span></a>

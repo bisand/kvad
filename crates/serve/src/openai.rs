@@ -473,7 +473,7 @@ pub async fn completions(
         }
     }
 
-    let offered = !tools.is_empty();
+    let offered = tools.clone();
     let (generation, pieces) = state
         .engine
         .chat(who.id, Entry::Request, &resident.key, turns, tools, sampling, false)?;
@@ -741,10 +741,9 @@ fn streamed(
     // Whose generation this is, for the row that records what it cost.
     owner: Option<i64>,
     started: std::time::Instant,
-    // `offered` is whether this request offered tools, and so whether
-    // `<tool_call>` in the reply is a call rather than a model writing
-    // about one.
-    offered: bool,
+    // The tools this request offered. With none, `<tool_call>` in the reply
+    // is a model writing about one rather than a call.
+    offered: Vec<serde_json::Value>,
 ) -> impl IntoResponse {
     let (events, rx) = tokio::sync::mpsc::channel::<Event>(64);
     let created = now_secs();
@@ -772,7 +771,7 @@ fn streamed(
         // at the end.
         let mut thinking = kvad::chat::Thinking::new();
         // And the calls out of what is left, when any were offered.
-        let mut parsing = offered.then(kvad::chat::ToolCalls::new);
+        let mut parsing = (!offered.is_empty()).then(|| kvad::chat::ToolCalls::new(offered));
         // How many calls have gone out, which is also the next one's index.
         let mut sent = 0usize;
         let completion = id.clone();
@@ -906,7 +905,7 @@ async fn whole(
     // Whose generation this is, for the row that records what it cost.
     owner: Option<i64>,
     started: std::time::Instant,
-    offered: bool,
+    offered: Vec<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, Fail> {
     let mut text = String::new();
     let mut working = String::new();
@@ -914,7 +913,7 @@ async fn whole(
     // The same two passes the stream makes, for the same reason: a reply is
     // assembled here from the pieces either way, so doing it differently
     // would be a second answer to the same question.
-    let mut parsing = offered.then(kvad::chat::ToolCalls::new);
+    let mut parsing = (!offered.is_empty()).then(|| kvad::chat::ToolCalls::new(offered));
     let mut found: Vec<kvad::chat::Called> = Vec::new();
     let take = |parsing: &mut Option<kvad::chat::ToolCalls>,
                     found: &mut Vec<kvad::chat::Called>,

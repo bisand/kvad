@@ -722,6 +722,11 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Evt>, cancel: Arc<AtomicBool>, mut load:
                         continue;
                     }
                 };
+                // The tag the prompt wrote for the model, said as the start of
+                // the reply, so that everybody reading it sees the trace open.
+                if s.llm.opens_trace(&ids) {
+                    tell(&tx, &tag, Evt::Token(crate::chat::OPEN.into()));
+                }
                 // The session reuses whatever of the previous turn's cache
                 // still matches, so a chat prefills only the newest message.
                 generating.extend(begin(s, &ids, &sampling, 0, tag, &tx, &cancel));

@@ -14,8 +14,8 @@
 //! Routing is per token, so a batch of prompt tokens generally touches most of
 //! the experts however you slice it. Walking tokens would read each chosen
 //! expert's weights again for every token that chose it; walking experts reads
-//! each one once, over exactly the rows that picked it, and scatters the
-//! weighted result back.
+//! each one once, over exactly the rows that picked it, and puts the
+//! weighted results back in the tokens' order.
 //!
 //! An expert nobody picked is skipped entirely, which is where the saving
 //! actually comes from at decode: one token reaches `top_k` experts, so eight
@@ -182,48 +182,53 @@ impl Moe {
     /// The mixture, grouped by expert.
     ///
     /// Route on the host, invert the per-token picks into a row list per
-    /// expert, then, for each expert anybody picked: gather its rows, run it
-    /// once over them, scale each row by that token's weight, and add the
-    /// result back where it came from. `index_add` is the scatter, and it is
-    /// an add rather than a write because a token's output is the *sum* over
-    /// its experts.
+    /// expert, and run each expert anybody picked once, over its rows. Their
+    /// answers, one after another, are then every token's `top_k` rows in the
+    /// wrong order: one gather puts each token's side by side, and a weighted
+    /// sum over them is the mixture.
+    ///
+    /// Not an `index_add` an expert, which this was: candle's copies all of
+    /// the output and then reads every index for every number in it, so a
+    /// pass paid for its rows squared.
     ///
     /// The device and the dtype come from `h` rather than from a field. They
     /// are the activations' own, which is the only answer that can be right,
     /// and one fewer thing for a loader to pass in wrongly.
     pub(crate) fn forward(&self, h: &Tensor, m: usize, e: usize) -> Res<Tensor> {
         let logits = self.gate.forward(h)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-        let (device, dtype) = (h.device(), h.dtype());
+        let (device, dtype, top_k) = (h.device(), h.dtype(), self.router.top_k);
 
-        let mut by_expert: Vec<(Vec<u32>, Vec<f32>)> =
-            vec![(Vec::new(), Vec::new()); self.router.n_experts];
-        let mut picks = Vec::with_capacity(self.router.top_k);
+        // The slots `i * top_k..` are token `i`'s. One the router leaves empty
+        // reads some row at weight zero.
+        let mut by_expert: Vec<(Vec<u32>, Vec<usize>)> = vec![Default::default(); self.router.n_experts];
+        let mut weights = vec![0f32; m * top_k];
+        let mut picks = Vec::with_capacity(top_k);
         for (i, row) in logits.iter().enumerate() {
             self.router.route(row, self.bias.as_deref(), &mut picks);
-            for &(expert, w) in &picks {
+            for (n, &(expert, w)) in picks.iter().enumerate() {
                 by_expert[expert].0.push(i as u32);
-                by_expert[expert].1.push(w);
+                by_expert[expert].1.push(i * top_k + n);
+                weights[i * top_k + n] = w;
             }
         }
 
-        // The shared experts run for every token whatever the router says, so
-        // they need no grouping and make a convenient accumulator.
-        let mut out = match &self.shared {
-            Some(shared) => shared.forward(h)?,
-            None => Tensor::zeros((m, e), dtype, device)?,
-        };
-        for (i, (rows, weights)) in by_expert.iter().enumerate() {
-            if rows.is_empty() {
-                continue;
+        let (mut ys, mut at) = (Vec::new(), vec![0u32; m * top_k]);
+        let mut done = 0;
+        for (expert, (rows, slots)) in self.experts.iter().zip(&by_expert).filter(|(_, (rows, _))| !rows.is_empty()) {
+            let idx = Tensor::from_slice(rows, rows.len(), device)?;
+            ys.push(expert.forward(&h.index_select(&idx, 0)?)?);
+            for &slot in slots {
+                at[slot] = done;
+                done += 1;
             }
-            let k = rows.len();
-            let idx = Tensor::from_slice(rows, (k,), device)?;
-            let xs = h.index_select(&idx, 0)?;
-            let w = Tensor::from_slice(weights, (k, 1), device)?.to_dtype(dtype)?;
-            let y = self.experts[i].forward(&xs)?.broadcast_mul(&w)?;
-            out = out.index_add(&idx, &y, 0)?;
         }
-        Ok(out)
+        let ys = Tensor::cat(&ys, 0)?.index_select(&Tensor::from_vec(at, m * top_k, device)?, 0)?;
+        let weights = Tensor::from_vec(weights, (m, top_k, 1), device)?.to_dtype(ys.dtype())?;
+        let routed = ys.reshape((m, top_k, e))?.broadcast_mul(&weights)?.sum(1)?.to_dtype(dtype)?;
+        match &self.shared {
+            Some(shared) => Ok((shared.forward(h)? + routed)?),
+            None => Ok(routed),
+        }
     }
 
     pub(crate) fn params(&self) -> usize {

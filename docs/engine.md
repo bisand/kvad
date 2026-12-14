@@ -468,8 +468,79 @@ rounds of 200 tokens each:
 
 So about 25 ms goes to 40 trips to the host to pick experts, 24 to 32 to the
 delta nets' many small operations, and 10 to the experts themselves. A prompt
-is read at the same speed, since `GpuQwen35::run` takes it a token at a time:
+was read at the same speed, since `GpuQwen35::run` took it a token at a time:
 those 2,423 tokens took three minutes.
+
+### Reading its prompt a chunk at a time
+
+The GPU now takes each layer over up to 512 tokens before the next, for this
+whole family: Qwen3.5, Qwen3-Next and Qwen4. A pass makes 40 trips to the host
+to pick experts, where each token made 40.
+
+The delta net was the part that looked as if it had to stay a loop, since each
+token's `S` is made from the last one's. Written out, though, a run of `δ`s is
+one triangular system, `(I + L) δ = β (v − e^G · k S₀)`, with
+`L_tj = β_t · e^(G_t − G_j) · (k_t · k_j)`, and doubling solves 64 tokens of it
+in six steps of matrix products. `delta_rule` in
+[`qwen3_5.rs`](../crates/gpu/src/qwen3_5.rs) has the derivation. A decode step
+is the same function at one token. Past the indexer's budget each token reads
+different positions, so each gets its own row of an attention mask.
+
+Qwen4-35B-A3B at q4 on the same M5 Pro, three interleaved rounds of the old
+binary and the new, 100 tokens written after each prompt, medians:
+
+| | before | after |
+|---|---|---|
+| 258-token prompt | 19.6 s, 13 tok/s | 1.6 s, 163 tok/s |
+| 2,904-token prompt | 206 s, 14 tok/s | 16.7 s, 174 tok/s |
+| decode after the short one | 13.1 tok/s | 22.5 tok/s |
+| decode after the long one | 9.8 tok/s | 13.9 tok/s |
+| peak footprint, long | 21.13 GB | 21.04 GB |
+
+The machine was not quiet: the old binary read the long prompt in 192 to 233 s
+and the new one in 14.8 to 18.2. Decode gained because the delta net and the
+mixture are fewer operations than they were, so the ablation above describes
+the code before this.
+
+Where a pass of 512 goes now, 2.7 s, taking work away again (two rounds):
+
+| left out | ms a pass |
+|---|---|
+| nothing | 2680 |
+| the delta nets' recurrence | 2450 |
+| the delta nets | 1890 |
+| attention | 2410 |
+| the routed experts | 2030 |
+| the whole mixture | 1430 |
+| all three | 700 |
+
+**Are the logits the same?** In f32, yes: a 150-token prompt cut six ways is
+within 2e-5 of a token at a time, on the CPU device and on Metal, and every
+position of the transformers fixtures agrees read in one pass.
+
+On the real model at q4 they part by 3 to 5% (median over 16 positions, worst
+17%). The first explanation was rounding: candle multiplies a quantised matrix
+by one row and by several with two kernels. That is most of the gap on the toy
+models, 2e-4 to 2e-3 of the logits and 2e-5 to 5e-5 with one kernel for both.
+On the real model one kernel for both left the gap where it was.
+
+It is the choice of experts. Each token picks 8 of 256 in each of 40 layers,
+and where the eighth and the ninth nearly tie, any rounding at all picks the
+other one. Against a token at a time, over 258 tokens:
+
+| | logits apart, median | worst | choices that changed, of 10,320 |
+|---|---|---|---|
+| the same again | 0 | 0 | 0 |
+| the embeddings moved by 1e-6, still a token at a time | 4.7% | 8.9% | 662 |
+| in chunks | 2.6% | 8.7% | 338 |
+| moved by 1e-6, the first run's experts kept | 0.022% | 0.061% | |
+| in chunks, the first run's experts kept | 0.024% | 0.10% | |
+
+So reading in chunks moves this model less than a millionth of noise does, and
+with the experts held still it moves it by 2e-4. Which token comes first was the
+same at 31 of 32 positions. Greedy text was the same for 100 tokens after the
+long prompt, and parted about halfway after the short one. A mixture's logits
+are worth comparing only with its experts pinned.
 
 ## Mamba, and a fixture the reference wrote
 

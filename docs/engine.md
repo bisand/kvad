@@ -441,7 +441,35 @@ One thing the fixture found is about fixtures: block scores pass a ReLU, so two
 blocks can tie at exactly 0, and dense Qwen4 under seed 0 did. Which of them is
 kept is then up to `topk`, and the two engines disagreed by 0.25 about nothing.
 
-Not measured: the published checkpoint, 114 GB.
+**The published checkpoint** (114 GB) was then run, on the GPU at q4 on an M5
+Pro with 48 GB. It holds 19.7 GB, peaks at 20.4 GB loading from its cache and
+24 GB building it, and answers, calls tools and finds a line in a 2,423-token
+prompt, past the indexer's 2,048. It also found three things no fixture had:
+
+- **The markers were special tokens.** Every Qwen before it marks `</think>`
+  and `<tool_call>` plain; Qwen4 marks them special, and decoding drops those.
+  Replies came back empty, the answer still inside the trace. `read_tokenizer`
+  takes the mark off.
+- **Packed experts were never cached**, so every load quantised 18 GB again:
+  160 s, and 7.4 s now that each slice is filed under a name of its own.
+- **It writes `True`.** Qwen's own parser leaves that a string; Kvad reads it
+  as the boolean the schema asks for.
+
+It decodes at 14.6 tok/s, 68 ms a token. Taking work away, three interleaved
+rounds of 200 tokens each:
+
+| left out | ms a token |
+|---|---|
+| nothing | 68.4 |
+| the router's readback, its picks made up | 43.1 |
+| the routed experts as well | 33.5 |
+| the 30 delta nets | 36.0 |
+| the delta nets and the whole mixture | 8.7 |
+
+So about 25 ms goes to 40 trips to the host to pick experts, 24 to 32 to the
+delta nets' many small operations, and 10 to the experts themselves. A prompt
+is read at the same speed, since `GpuQwen35::run` takes it a token at a time:
+those 2,423 tokens took three minutes.
 
 ## Mamba, and a fixture the reference wrote
 

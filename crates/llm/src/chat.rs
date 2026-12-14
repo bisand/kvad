@@ -588,6 +588,9 @@ fn partial(s: &str, tag: &str) -> usize {
 const CALL_OPEN: &str = "<tool_call>";
 const CALL_CLOSE: &str = "</tool_call>";
 
+/// What a reply is taken apart by, and so must still hold once decoded.
+pub(crate) const MARKERS: [&str; 4] = [OPEN, CLOSE, CALL_OPEN, CALL_CLOSE];
+
 /// Pulling tool calls out of a reply as it streams.
 ///
 /// The same problem as [`Thinking`] and the same shape of answer: a tag is
@@ -791,7 +794,8 @@ fn parse_functions(body: &str, tools: &[serde_json::Value]) -> Option<Vec<Called
 /// The format does not say which `75001` is: a postcode the tool declared a
 /// string, or a count. The tool's schema does. Text that is not what the
 /// schema asks for stays text, for the tool to refuse in its own words. This
-/// is the rule of the parser Qwen4 ships (`qwen4_detector.py`).
+/// is the rule of the parser Qwen4 ships (`qwen4_detector.py`), but for
+/// `True` and `False`, which Qwen4-35B-A3B writes and that parser leaves text.
 fn typed(text: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
     use serde_json::Value;
     fn kind(schema: &Value) -> Option<&str> {
@@ -815,6 +819,11 @@ fn typed(text: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
         Some("object") => v.is_object(),
         Some("array") => v.is_array(),
         _ => true,
+    };
+    let text = match (kind, text) {
+        (Some("boolean"), "True") => "true",
+        (Some("boolean"), "False") => "false",
+        _ => text,
     };
     serde_json::from_str(text).ok().filter(fits).unwrap_or_else(|| Value::String(text.to_string()))
 }
@@ -1214,14 +1223,15 @@ mod tests {
                 "count": { "type": ["null", "integer"] },
                 "ratio": { "anyOf": [{ "type": "null" }, { "type": "number" }] },
                 "lines": { "type": "array" },
+                "dry": { "type": "boolean" },
             },
         }}})];
         let reply = "Sure.<tool_call>\n<function=edit>\n<parameter=postcode>\n75001\n</parameter>\n\
                      <parameter=count>\n3\n</parameter>\n<parameter=ratio>\nhalf\n</parameter>\n\
-                     <parameter=lines>\n[1, 2]\n</parameter>\n<parameter=code>\nif a < b {\n\n}\n</parameter>\n\
+                     <parameter=lines>\n[1, 2]\n</parameter>\n<parameter=dry>\nTrue\n</parameter>\n<parameter=code>\nif a < b {\n\n}\n</parameter>\n\
                      </function>\n</tool_call><tool_call>\n<function=ls>\n</function>\n</tool_call>";
         let want = [
-            r#"{"postcode":"75001","count":3,"ratio":"half","lines":[1,2],"code":"if a < b {\n\n}"}"#,
+            r#"{"postcode":"75001","count":3,"ratio":"half","lines":[1,2],"dry":true,"code":"if a < b {\n\n}"}"#,
             "{}",
         ];
         // Whole, and a character at a time.

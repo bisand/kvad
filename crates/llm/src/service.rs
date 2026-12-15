@@ -229,6 +229,13 @@ pub enum GpuMode {
     Bf16,
     Q8,
     Q4,
+    /// q8, with a mixture's routed experts left in the CPU engine's q8
+    /// cache file and read through its expert cache: a model too big for
+    /// memory at q8, streamed from the disk. Attention and the dense layers
+    /// stay on the GPU, so it reads a prompt about four times as fast as the
+    /// CPU streaming the same file (docs/serve.md). Not in [`Backend::ALL`]:
+    /// only a mixture can stream, so it is offered per model.
+    Q8Streamed,
 }
 
 impl Backend {
@@ -254,6 +261,7 @@ impl std::fmt::Display for Backend {
             Backend::Gpu(GpuMode::Bf16) => f.write_str("gpu bf16"),
             Backend::Gpu(GpuMode::Q8) => f.write_str("gpu q8"),
             Backend::Gpu(GpuMode::Q4) => f.write_str("gpu q4"),
+            Backend::Gpu(GpuMode::Q8Streamed) => f.write_str("gpu q8 streamed"),
         }
     }
 }

@@ -379,19 +379,25 @@ GPU is twice the memory and, on this machine, no faster than the CPU's q8.
 
 **A model too big at q8 gets `gpu-q4`.** Qwen4-35B-A3B is 39 GB at q8 and this
 machine gives weights 36. The alternative is to keep q8 and stream what does
-not fit from the disk, and it is slower. Medians of three interleaved rounds,
-a 43-token prompt and 400 greedy tokens:
+not fit from the disk, and it is slower. Medians of interleaved rounds on
+v0.36.0, a 43-token prompt and 400 greedy tokens, and a 783-token prompt and
+64 more:
 
-| Qwen4-35B-A3B | decode |
-|---|---|
-| `gpu-q4` | 15.1 tok/s |
-| `cpu-q8`, streamed through the expert cache | 10.9 tok/s |
-| `gpu-q8` with `KVAD_GPU_EXPERTS=host` | 9.7 tok/s |
+| Qwen4-35B-A3B | decode | reading 783 tokens |
+|---|---|---|
+| `gpu-q4` | 21.7 tok/s | 4.2 s |
+| `gpu-q8-streamed`: attention on the GPU, experts streamed to the CPU | 9.5 tok/s | 21 s |
+| `cpu-q8`, streamed through the expert cache | 11.2 tok/s | 80 s |
 
 This one is a quantisation trade, and only the speed was measured. **Stream at
 q8**, beside Load on the Models page, makes the other choice for a mixture
-(`--backend cpu-q8` on the command line). A model too big even at q4 still goes
-to the CPU and streams.
+(`--backend gpu-q8-streamed` on the command line). It streams on the GPU,
+which reads a prompt four times as fast as the CPU and writes 15% slower; a
+chat sends the whole conversation each turn, so reading is most of the wait.
+Where the GPU cannot stream the architecture, it streams on the CPU. The GPU
+reads the experts from the CPU's q8 cache file, so the first streamed load of
+a model writes that file, which takes minutes. A model too big even at q4
+still goes to the CPU and streams.
 
 **The model nobody has downloaded yet.** Asking which architecture a model is
 only works for a model whose config is on this disk, and the first load of

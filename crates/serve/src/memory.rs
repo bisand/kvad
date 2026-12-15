@@ -186,7 +186,7 @@ pub fn weights_of(params: u64, backend: Backend) -> u64 {
     match backend {
         Backend::Cpu(p) => p.weight_bytes(params),
         Backend::Gpu(GpuMode::Bf16) => params * 2,
-        Backend::Gpu(GpuMode::Q8) => Precision::Q8.weight_bytes(params),
+        Backend::Gpu(GpuMode::Q8 | GpuMode::Q8Streamed) => Precision::Q8.weight_bytes(params),
         Backend::Gpu(GpuMode::Q4) => Precision::Q4.weight_bytes(params),
     }
 }
@@ -212,6 +212,7 @@ pub fn need(repo: &str, backend: Backend, context: usize) -> Need {
         Backend::Cpu(p @ (Precision::Q8 | Precision::Q4)) => {
             std::fs::metadata(kvad::qcache::path_for(repo, p)).ok().map(|m| m.len())
         }
+        crate::engine::STREAMED => std::fs::metadata(kvad::qcache::path_for(repo, Precision::Q8)).ok().map(|m| m.len()),
         _ => None,
     };
     let from_params = local.params.map(|n| weights_of(n, backend));
@@ -226,8 +227,8 @@ pub fn need(repo: &str, backend: Backend, context: usize) -> Need {
         })
         .unwrap_or(0);
 
-    let streams =
-        local.reads.mixture() && matches!(backend, Backend::Cpu(Precision::Q8 | Precision::Q4));
+    let streams = local.reads.mixture()
+        && matches!(backend, Backend::Cpu(Precision::Q8 | Precision::Q4) | crate::engine::STREAMED);
     Need { weights, kv, streams }
 }
 

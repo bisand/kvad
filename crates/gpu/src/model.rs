@@ -966,11 +966,29 @@ pub fn session(
     device: Device,
     progress: &mut dyn FnMut(&str),
 ) -> Res<Box<dyn Session>> {
-    // A turn at the device for the whole load: the weights go up as they
-    // are read, and a stage held for another machine may be running.
-    crate::common::alone(|| read_session(repo, paths, spec, dtype, quant, device, progress))
+    let host = std::env::var("KVAD_GPU_EXPERTS").as_deref() == Ok("host");
+    session_at(repo, paths, spec, dtype, quant, device, host, progress)
 }
 
+/// [`session`], saying whether a mixture's routed experts stay on the host
+/// rather than reading `KVAD_GPU_EXPERTS`: the server asks for it per load.
+#[allow(clippy::too_many_arguments)]
+pub fn session_at(
+    repo: &str,
+    paths: &[std::path::PathBuf],
+    spec: &Spec,
+    dtype: DType,
+    quant: Option<GgmlDType>,
+    device: Device,
+    host: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Res<Box<dyn Session>> {
+    // A turn at the device for the whole load: the weights go up as they
+    // are read, and a stage held for another machine may be running.
+    crate::common::alone(|| read_session(repo, paths, spec, dtype, quant, device, host, progress))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_session(
     repo: &str,
     paths: &[std::path::PathBuf],
@@ -978,6 +996,7 @@ fn read_session(
     dtype: DType,
     quant: Option<GgmlDType>,
     device: Device,
+    host: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Res<Box<dyn Session>> {
     let arch = &spec.arch;
@@ -994,7 +1013,7 @@ fn read_session(
     // questions are answered by the load: a file is only whole once every
     // weight has been through it, and a mapped file is only known to be
     // missing something once the architecture has finished asking.
-    let mut cache = match hosted_experts(repo, paths, spec, quant)? {
+    let mut cache = match hosted_experts(repo, paths, spec, quant, host)? {
         Some(source) => {
             progress("routed experts on the host, read through the expert cache");
             Vault::hosting(source)
@@ -1028,21 +1047,27 @@ fn read_session(
     Ok(session)
 }
 
-/// The CPU engine's cache file for this model, when `KVAD_GPU_EXPERTS=host`
-/// asks for its routed experts to stay off the device. How much of them is in
-/// memory is `KVAD_EXPERT_CACHE`, in gigabytes.
+/// Whether a mixture of `arch` can keep its routed experts on the host.
+pub fn hosts_experts(arch: Arch) -> bool {
+    ["llama", "qwen3_next", "qwen4_exp"].iter().any(|a| arch.is(a))
+}
+
+/// The CPU engine's cache file for this model, when `host` (or
+/// `KVAD_GPU_EXPERTS=host`) asks for its routed experts to stay off the
+/// device. How much of them is in memory is `KVAD_EXPERT_CACHE`, in
+/// gigabytes.
 fn hosted_experts(
     repo: &str,
     paths: &[std::path::PathBuf],
     spec: &Spec,
     quant: Option<GgmlDType>,
+    host: bool,
 ) -> Res<Option<Box<dyn kvad::qcache::Source>>> {
     use kvad::quant::Precision;
-    if std::env::var("KVAD_GPU_EXPERTS").as_deref() != Ok("host") {
+    if !host {
         return Ok(None);
     }
-    let family = ["llama", "qwen3_next", "qwen4_exp"].iter().any(|a| spec.arch.is(a));
-    if !family || Router::count(&spec.config).is_none() {
+    if !hosts_experts(spec.arch) || Router::count(&spec.config).is_none() {
         return Err("KVAD_GPU_EXPERTS=host is for a Llama-family or Qwen3-Next-family mixture".into());
     }
     let (precision, name) = match quant {

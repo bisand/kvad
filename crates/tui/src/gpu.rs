@@ -30,7 +30,7 @@ fn load_on_gpu(
     let dtype = kvad_gpu::model::parse_dtype("bf16").expect("known dtype");
     let quant = match mode {
         GpuMode::Bf16 => None,
-        GpuMode::Q8 => kvad_gpu::model::parse_quant("q8").expect("known quant"),
+        GpuMode::Q8 | GpuMode::Q8Streamed => kvad_gpu::model::parse_quant("q8").expect("known quant"),
         GpuMode::Q4 => kvad_gpu::model::parse_quant("q4").expect("known quant"),
     };
     let id = kvad::weights::model_id(repo);
@@ -49,6 +49,7 @@ fn load_on_gpu(
             .into());
         }
         let device = kvad_gpu::model::pick_device(None)?;
-        kvad_gpu::model::session(&id, &files.weights, spec, dtype, quant, device, progress)
+        let host = mode == GpuMode::Q8Streamed;
+        kvad_gpu::model::session_at(&id, &files.weights, spec, dtype, quant, device, host, progress)
     })
 }

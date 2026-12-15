@@ -245,9 +245,11 @@ pub(crate) fn arrays(entry: &serde_json::Value) -> Res<Vec<(u64, u64)>> {
 }
 
 /// `layers.3.mlp.experts.7.gate_proj.weight` -> `(3, 7)`, and Nemotron-H's
-/// `backbone.layers.3.mixer.experts.7.up_proj.weight` the same.
+/// `backbone.layers.3.mixer.experts.7.up_proj.weight` the same, and Qwen3.5's
+/// and Qwen4's, which start with `language_model.`.
 fn parse_expert(name: &str) -> Option<(usize, usize)> {
-    let rest = name.strip_prefix("backbone.").unwrap_or(name).strip_prefix("layers.")?;
+    let rest = name.strip_prefix("backbone.").or_else(|| name.strip_prefix("language_model.")).unwrap_or(name);
+    let rest = rest.strip_prefix("layers.")?;
     let (layer, rest) = rest.split_once(".mlp.experts.").or_else(|| rest.split_once(".mixer.experts."))?;
     let (expert, _) = rest.split_once('.')?;
     Some((layer.parse().ok()?, expert.parse().ok()?))
@@ -832,6 +834,7 @@ mod tests {
         assert_eq!(parse_expert("layers.3.mlp.experts.7.gate_proj.weight"), Some((3, 7)));
         assert_eq!(parse_expert("layers.0.mlp.experts.127.down_proj.weight"), Some((0, 127)));
         assert_eq!(parse_expert("backbone.layers.5.mixer.experts.511.up_proj.weight"), Some((5, 511)));
+        assert_eq!(parse_expert("language_model.layers.39.mlp.experts.255.gate_proj.weight"), Some((39, 255)));
         // The shared expert runs for every token and is not one of these.
         assert_eq!(parse_expert("backbone.layers.5.mixer.shared_experts.up_proj.weight"), None);
         // Nor is the multi-token-prediction head's mixture, which is never run.

@@ -484,6 +484,16 @@
                 >
                   Load
                 </button>
+                {#if m.stream_at}
+                  <button
+                    class="btn btn-sm"
+                    disabled={!!models.busy || models.residents.some((r) => r.id === `${m.id}@${m.stream_at}`)}
+                    onclick={notToggle(() => models.load(m.id, m.stream_at))}
+                    title="Too large for memory at q8. This keeps q8 and reads the experts that do not fit from disk, on the CPU. Slower than q4 on the GPU."
+                  >
+                    Stream at q8
+                  </button>
+                {/if}
                 <button
                   class="btn btn-sm btn-ghost"
                   class:hidden={m.lora}

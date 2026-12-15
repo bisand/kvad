@@ -377,6 +377,22 @@ dispatches on rather than a second copy of it. And it stays at q8 on both
 sides, so the comparison is the same arithmetic in two places: bf16 on the
 GPU is twice the memory and, on this machine, no faster than the CPU's q8.
 
+**A model too big at q8 gets `gpu-q4`.** Qwen4-35B-A3B is 39 GB at q8 and this
+machine gives weights 36. The alternative is to keep q8 and stream what does
+not fit from the disk, and it is slower. Medians of three interleaved rounds,
+a 43-token prompt and 400 greedy tokens:
+
+| Qwen4-35B-A3B | decode |
+|---|---|
+| `gpu-q4` | 15.1 tok/s |
+| `cpu-q8`, streamed through the expert cache | 10.9 tok/s |
+| `gpu-q8` with `KVAD_GPU_EXPERTS=host` | 9.7 tok/s |
+
+This one is a quantisation trade, and only the speed was measured. **Stream at
+q8**, beside Load on the Models page, makes the other choice for a mixture
+(`--backend cpu-q8` on the command line). A model too big even at q4 still goes
+to the CPU and streams.
+
 **The model nobody has downloaded yet.** Asking which architecture a model is
 only works for a model whose config is on this disk, and the first load of
 anything is the case where it is not. The two ways of knowing nothing were

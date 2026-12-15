@@ -62,6 +62,9 @@ pub struct Model {
     /// A mixture of experts, which is what lets a model over memory stream
     /// at all.
     pub mixture: bool,
+    /// The backend that keeps q8 and streams what does not fit, for a mixture
+    /// too big at q8. A choice to offer: the default takes q4 instead.
+    pub stream_at: Option<String>,
     /// `chat` for a language model, `image` for a text-to-image pipeline,
     /// `video` for a text-to-video one, `speech` for a Whisper.
     pub kind: crate::scheduler::Kind,
@@ -331,6 +334,7 @@ fn describe(m: &hub::LocalModel, trained: bool) -> Model {
         _ => None,
     };
     let fit = m.fit();
+    let stream_at = stream_at(m, kvad::machine::usable_memory_cached()).filter(|_| blocker.is_none());
     Model {
         id: m.id.clone(),
         arch: m.arch.map(|a| a.to_string()),
@@ -344,12 +348,21 @@ fn describe(m: &hub::LocalModel, trained: bool) -> Model {
         crawls: fit.crawls(),
         disk_per_token: fit.per_token(),
         mixture: m.reads.mixture(),
+        stream_at: stream_at.map(crate::engine::id_of),
         kind: crate::scheduler::Kind::of_pipeline(pipeline.as_deref()),
         pipeline,
         lora: m.lora.is_some(),
         adapts: m.lora.as_ref().and_then(|l| l.adapts).map(str::to_string),
         detail: detail_of(m),
     }
+}
+
+/// Where `m` runs at q8 with its experts read from the disk: the CPU, for a
+/// mixture whose q8 weights are more than `usable`. A dense model reads every
+/// weight for every token, so streaming one is not worth offering.
+fn stream_at(m: &hub::LocalModel, usable: Option<u64>) -> Option<Backend> {
+    let over = Precision::Q8.weight_bytes(m.params?) > usable?;
+    (over && m.reads.mixture()).then_some(Backend::Cpu(Precision::Q8))
 }
 
 #[derive(serde::Serialize)]
@@ -402,8 +415,8 @@ pub struct QCache {
 
 /// The backend a load uses when the request does not name one: what this
 /// build prefers for this model, which is `gpu-q8` wherever the GPU backend
-/// can run the architecture. See [`crate::engine::preferred`], which is where
-/// the measurements are.
+/// can run the architecture, and `gpu-q4` where only that fits. See
+/// [`crate::engine::preferred`], which is where the measurements are.
 ///
 /// Never a stored setting. There used to be one, and every load from the
 /// Models page wrote it, because the page names its picker's backend on
@@ -467,9 +480,14 @@ fn packed(model: &hub::LocalModel) -> bool {
         .is_some_and(|config| config.get("quantization_config").is_some())
 }
 
-/// The CPU instead of the GPU, for a model the GPU cannot take: packed
-/// weights (see [`packed`]), which go to `cpu-q8`, the same arithmetic as the
-/// `gpu-q8` they were denied; or a model too big for memory.
+/// The GPU at q4 for a model too big for memory at q8, and the CPU for one
+/// the GPU cannot take at all: packed weights (see [`packed`]), which go to
+/// `cpu-q8`, the same arithmetic as the `gpu-q8` they were denied; or a model
+/// too big for memory even at q4.
+///
+/// Qwen4-35B-A3B is the case between: 39 GB at q8 on a machine that gives
+/// weights 36. Streamed at q8 on the CPU it writes 11 tok/s, against 15 at
+/// `gpu-q4`.
 ///
 /// The CPU reads memory-mapped weights, so a model bigger than memory still
 /// runs there, from the disk, and a mixture streams its experts through a
@@ -482,9 +500,9 @@ fn packed(model: &hub::LocalModel) -> bool {
 /// it: the CPU, at the best precision [`hub::fit_of`] says it runs at, which
 /// for a model over memory is the smallest.
 ///
-/// Weighed at q8, because that is the GPU default, against usable memory
-/// and not the server's budget: whether the GPU can hold a model at all is a
-/// fact about the machine, not about what else happens to be loaded.
+/// Weighed against usable memory and not the server's budget: whether the GPU
+/// can hold a model at all is a fact about the machine, not about what else
+/// happens to be loaded.
 fn fitted(
     preferred: Backend,
     local: Option<&hub::LocalModel>,
@@ -497,11 +515,13 @@ fn fitted(
     let (Backend::Gpu(_), Some(model), Some(usable)) = (preferred, local, usable) else {
         return preferred;
     };
-    match model.params {
-        Some(params) if Precision::Q8.weight_bytes(params) > usable => {
-            Backend::Cpu(model.fit().precision().unwrap_or(Precision::Q4))
-        }
-        _ => preferred,
+    let Some(params) = model.params else { return preferred };
+    if Precision::Q8.weight_bytes(params) <= usable {
+        preferred
+    } else if Precision::Q4.weight_bytes(params) <= usable {
+        Backend::Gpu(kvad::service::GpuMode::Q4)
+    } else {
+        Backend::Cpu(model.fit().precision().unwrap_or(Precision::Q4))
     }
 }
 
@@ -978,11 +998,11 @@ mod tests {
         }
     }
 
-    /// A model the GPU cannot hold at q8 goes to the CPU, where it can run
-    /// from the disk, and so does one whose weights are packed; anything
-    /// else keeps what the build prefers.
+    /// A model too big at q8 gets the GPU at q4. One too big even for that
+    /// goes to the CPU, where it can run from the disk, and so does one whose
+    /// weights are packed; anything else keeps what the build prefers.
     #[test]
-    fn a_model_the_gpu_cannot_take_defaults_to_the_cpu() {
+    fn a_model_too_big_for_the_gpu_at_q8_gets_q4_and_then_the_cpu() {
         const GB: u64 = 1_000_000_000;
         let gpu = Backend::Gpu(kvad::service::GpuMode::Q8);
         let sized = |params: u64| hub::LocalModel {
@@ -997,7 +1017,11 @@ mod tests {
         let huge = sized(10_000 * GB);
         assert_eq!(fitted(gpu, Some(&huge), false, Some(36 * GB)), Backend::Cpu(Precision::Q4));
 
-        // The 80B against this machine's 36 GB: about 85 GB at q8.
+        // Qwen4-35B, its n-gram table left out: 39 GB at q8, and q4 fits.
+        let q4 = Backend::Gpu(kvad::service::GpuMode::Q4);
+        assert_eq!(fitted(gpu, Some(&sized(35 * GB)), false, Some(36 * GB)), q4);
+
+        // The 80B against this machine's 36 GB: about 50 GB even at q4.
         assert!(matches!(fitted(gpu, Some(&sized(80 * GB)), false, Some(36 * GB)), Backend::Cpu(_)));
 
         // One that fits keeps the GPU.
@@ -1010,6 +1034,13 @@ mod tests {
         // And a CPU preference is left alone.
         let cpu = Backend::Cpu(Precision::Q8);
         assert_eq!(fitted(cpu, Some(&huge), false, Some(36 * GB)), cpu);
+
+        // Streaming at q8 is offered for a mixture over memory at q8, and not
+        // for one that fits, nor for a dense model.
+        assert_eq!(stream_at(&sized(35 * GB), Some(36 * GB)), Some(cpu));
+        assert_eq!(stream_at(&sized(14 * GB), Some(36 * GB)), None);
+        let dense = hub::LocalModel { reads: hub::Reads::Everything, ..sized(35 * GB) };
+        assert_eq!(stream_at(&dense, Some(36 * GB)), None);
 
         // Packed weights are the CPU's to decode, however small the model,
         // and at q8, which is what the GPU would have run it at.

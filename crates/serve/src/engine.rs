@@ -32,7 +32,7 @@ fn across(repo: &str, backend: Backend, progress: &mut dyn FnMut(&str), watch: &
     // quantised to, or f32 beside dense ones.
     let precision = match backend {
         Backend::Cpu(precision) => precision,
-        Backend::Gpu(kvad::service::GpuMode::Q8) => Precision::Q8,
+        Backend::Gpu(kvad::service::GpuMode::Q8 | kvad::service::GpuMode::Q8Streamed) => Precision::Q8,
         Backend::Gpu(kvad::service::GpuMode::Q4) => Precision::Q4,
         Backend::Gpu(kvad::service::GpuMode::Bf16) => Precision::F32,
     };
@@ -275,14 +275,20 @@ pub fn id_of(backend: Backend) -> String {
     backend.to_string().replace(' ', "-")
 }
 
-/// The backend a wire name means, if this build has it.
+/// The backend a wire name means, if this build has it: one of
+/// [`Backend::ALL`], or the GPU streaming a mixture, which the Models page
+/// offers per model.
 pub fn parse(id: &str) -> Option<Backend> {
     Backend::ALL
         .iter()
         .copied()
+        .chain([STREAMED])
         .filter(|b| cfg!(feature = "gpu") || matches!(b, Backend::Cpu(_)))
         .find(|b| id_of(*b) == id)
 }
+
+/// A mixture at q8 on the GPU with its routed experts read from the disk.
+pub const STREAMED: Backend = Backend::Gpu(kvad::service::GpuMode::Q8Streamed);
 
 /// Whether this build can load a pipeline of this class: an image
 /// pipeline's, a video pipeline's, or Whisper's.
@@ -339,6 +345,19 @@ pub fn preferred_pipeline(pipeline: &str) -> Backend {
 
 /// Whether this build has a GPU backend and this machine a GPU it can use:
 /// asked once, of candle.
+/// Whether a mixture of `arch` can stream its experts on this machine's GPU
+/// ([`STREAMED`]), rather than only on the CPU.
+pub fn streams_on_gpu(arch: Option<kvad::model::Arch>) -> bool {
+    #[cfg(feature = "gpu")]
+    return gpu_here()
+        && arch.is_some_and(|arch| kvad_gpu::model::supports(arch) && kvad_gpu::model::hosts_experts(arch));
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = arch;
+        false
+    }
+}
+
 fn gpu_here() -> bool {
     #[cfg(feature = "gpu")]
     {
@@ -501,7 +520,7 @@ mod gpu {
     pub(super) fn quant(mode: GpuMode) -> Option<kvad_gpu::model::Quant> {
         let name = match mode {
             GpuMode::Bf16 => "none",
-            GpuMode::Q8 => "q8",
+            GpuMode::Q8 | GpuMode::Q8Streamed => "q8",
             GpuMode::Q4 => "q4",
         };
         kvad_gpu::model::parse_quant(name).expect("known quant")
@@ -580,6 +599,10 @@ mod gpu {
     ) -> Result<Llm, Box<dyn std::error::Error>> {
         let dtype = kvad_gpu::model::parse_dtype(DTYPE).expect("known dtype");
         let quant = quant(mode);
+        let host = mode == GpuMode::Q8Streamed;
+        if host {
+            write_cpu_cache(repo, progress, watch)?;
+        }
         // Which architecture this is, and whether there is a GPU
         // implementation of it, is the GPU crate's question and is answered
         // in one place: `session` dispatches on the config and names what it
@@ -590,8 +613,21 @@ mod gpu {
         let id = kvad::weights::model_id(repo);
         Llm::load_custom(repo, progress, watch, &mut |files, spec, progress| {
             let device = kvad_gpu::model::pick_device(None)?;
-            kvad_gpu::model::session(&id, &files.weights, spec, dtype, quant, device, progress)
+            kvad_gpu::model::session_at(&id, &files.weights, spec, dtype, quant, device, host, progress)
         })
+    }
+
+    /// The CPU engine's q8 cache file, which a streamed GPU load reads its
+    /// experts from: written by a CPU load at q8 when it is not there yet,
+    /// once, which takes minutes for a big mixture.
+    fn write_cpu_cache(repo: &str, progress: &mut dyn FnMut(&str), watch: &Watcher) -> Result<(), Box<dyn std::error::Error>> {
+        let id = kvad::weights::model_id(repo);
+        if kvad::qcache::path_for(&id, kvad::quant::Precision::Q8).exists() {
+            return Ok(());
+        }
+        progress("writing the q8 cache file the GPU streams experts from, once");
+        drop(kvad::service::cpu_loader()(repo, kvad::service::Backend::Cpu(kvad::quant::Precision::Q8), progress, watch)?);
+        Ok(())
     }
 }
 
@@ -640,5 +676,10 @@ mod tests {
         assert_eq!(parse("cpu-q8").map(id_of).as_deref(), Some("cpu-q8"));
         assert!(parse("nonsense").is_none());
         assert_eq!(offered.iter().any(|c| c.id.starts_with("gpu-")), cfg!(feature = "gpu"));
+        // Streaming on the GPU is offered per model, not in the picker, and
+        // its name parses back where there is a GPU.
+        assert_eq!(id_of(STREAMED), "gpu-q8-streamed");
+        assert!(!offered.iter().any(|c| c.id == "gpu-q8-streamed"));
+        assert_eq!(parse("gpu-q8-streamed"), cfg!(feature = "gpu").then_some(STREAMED));
     }
 }

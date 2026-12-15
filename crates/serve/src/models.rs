@@ -334,7 +334,8 @@ fn describe(m: &hub::LocalModel, trained: bool) -> Model {
         _ => None,
     };
     let fit = m.fit();
-    let stream_at = stream_at(m, kvad::machine::usable_memory_cached()).filter(|_| blocker.is_none());
+    let gpu = !packed(m) && crate::engine::streams_on_gpu(m.arch);
+    let stream_at = stream_at(m, kvad::machine::usable_memory_cached(), gpu).filter(|_| blocker.is_none());
     Model {
         id: m.id.clone(),
         arch: m.arch.map(|a| a.to_string()),
@@ -357,12 +358,15 @@ fn describe(m: &hub::LocalModel, trained: bool) -> Model {
     }
 }
 
-/// Where `m` runs at q8 with its experts read from the disk: the CPU, for a
-/// mixture whose q8 weights are more than `usable`. A dense model reads every
-/// weight for every token, so streaming one is not worth offering.
-fn stream_at(m: &hub::LocalModel, usable: Option<u64>) -> Option<Backend> {
+/// Where `m` runs at q8 with its experts read from the disk, for a mixture
+/// whose q8 weights are more than `usable`: the GPU when it can (`gpu`), which
+/// reads a prompt about four times as fast as the CPU and writes about as
+/// fast, else the CPU. A dense model reads every weight for every token, so
+/// streaming one is not worth offering.
+fn stream_at(m: &hub::LocalModel, usable: Option<u64>, gpu: bool) -> Option<Backend> {
     let over = Precision::Q8.weight_bytes(m.params?) > usable?;
-    (over && m.reads.mixture()).then_some(Backend::Cpu(Precision::Q8))
+    let on = if gpu { crate::engine::STREAMED } else { Backend::Cpu(Precision::Q8) };
+    (over && m.reads.mixture()).then_some(on)
 }
 
 #[derive(serde::Serialize)]
@@ -1035,12 +1039,13 @@ mod tests {
         let cpu = Backend::Cpu(Precision::Q8);
         assert_eq!(fitted(cpu, Some(&huge), false, Some(36 * GB)), cpu);
 
-        // Streaming at q8 is offered for a mixture over memory at q8, and not
-        // for one that fits, nor for a dense model.
-        assert_eq!(stream_at(&sized(35 * GB), Some(36 * GB)), Some(cpu));
-        assert_eq!(stream_at(&sized(14 * GB), Some(36 * GB)), None);
+        // Streaming at q8 is offered for a mixture over memory at q8, on the
+        // GPU where it can, and not for one that fits, nor for a dense model.
+        assert_eq!(stream_at(&sized(35 * GB), Some(36 * GB), true), Some(crate::engine::STREAMED));
+        assert_eq!(stream_at(&sized(35 * GB), Some(36 * GB), false), Some(cpu));
+        assert_eq!(stream_at(&sized(14 * GB), Some(36 * GB), true), None);
         let dense = hub::LocalModel { reads: hub::Reads::Everything, ..sized(35 * GB) };
-        assert_eq!(stream_at(&dense, Some(36 * GB)), None);
+        assert_eq!(stream_at(&dense, Some(36 * GB), true), None);
 
         // Packed weights are the CPU's to decode, however small the model,
         // and at q8, which is what the GPU would have run it at.

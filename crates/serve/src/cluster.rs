@@ -74,6 +74,8 @@ pub fn spreads(repo: &str, backend: Backend) -> bool {
     let name = kvad::weights::model_id(repo);
     let arch = kvad::hub::find_local(&name).or_else(|| kvad::hub::find_trained(&name)).and_then(|model| model.arch);
     match backend {
+        // Its experts are read from this machine's disk.
+        crate::engine::STREAMED => false,
         Backend::Cpu(_) => !arch.is_some_and(|arch| !arch.splits()),
         #[cfg(feature = "gpu")]
         Backend::Gpu(_) => !arch.is_some_and(|arch| !(arch.splits() && kvad_gpu::model::stage::supports(arch))),

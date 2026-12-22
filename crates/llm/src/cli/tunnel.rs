@@ -121,7 +121,7 @@ fn server(args: &Args) -> Res<String> {
             return Err(format!("{url} is not a kvad:// server. A tunnel is to a server this device is paired with; an http:// one is a port already").into())
         }
         Choice::Local => return Err("--local is this process, and a tunnel is to a server: --remote kvad://<node id>".into()),
-        Choice::Unset => {}
+        Choice::Unset | Choice::Awaited => {}
     }
     let configured = std::env::var(client::URL_VAR).ok().or_else(|| client::Settings::read().ok()?.client_url);
     if let Some(url) = configured.filter(|u| u.trim().starts_with("kvad://")) {

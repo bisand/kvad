@@ -19,7 +19,9 @@
 //! 4. A kvad answering `/api/health` where this machine's service listens:
 //!    the address its unit file gives it, else `server.bind` from the same
 //!    file, else the default port.
-//! 5. Nothing answering: this process, as the CLI always worked.
+//! 5. Nothing answering: this process, as the CLI always worked. Except for
+//!    `kvad mcp`, which can be started before the service is up at login, and
+//!    takes the address in 4 on trust.
 //!
 //! The first three are things somebody said, and a server they name that
 //! does not answer is an error, not a reason to quietly do the work here
@@ -70,6 +72,9 @@ pub enum Choice {
     Local,
     /// `--remote URL`.
     Remote(String),
+    /// Nothing, from a command that outlives the asking: as [`Choice::Unset`],
+    /// but a service that is not answering yet is still the one meant.
+    Awaited,
 }
 
 /// Where a command runs.
@@ -110,7 +115,7 @@ pub fn resolve(choice: &Choice) -> Result<Target, String> {
     match choice {
         Choice::Local => return Ok(Target::Local { why: "--local".into() }),
         Choice::Remote(url) => return Ok(Target::Remote(Remote::new(url, Why::Flag)?)),
-        Choice::Unset => {}
+        Choice::Unset | Choice::Awaited => {}
     }
     if let Some(url) = std::env::var(URL_VAR).ok().filter(|v| !v.trim().is_empty()) {
         return Ok(Target::Remote(Remote::new(&url, Why::Env)?));
@@ -124,6 +129,7 @@ pub fn resolve(choice: &Choice) -> Result<Target, String> {
     let remote = Remote::new(&address, Why::Service)?;
     match remote.probe() {
         Probe::Kvad => Ok(Target::Remote(remote)),
+        Probe::Nothing if *choice == Choice::Awaited => Ok(Target::Remote(remote)),
         Probe::Other(what) => Ok(Target::Local {
             why: format!("{} answers {address}, and it is not kvad", what),
         }),

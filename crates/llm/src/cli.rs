@@ -39,7 +39,7 @@ pub mod spec;
 pub mod tunnel;
 
 use crate::Args;
-use kvad::client::{self, Remote, Target};
+use kvad::client::{self, Choice, Remote, Target};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -48,7 +48,12 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 /// Not said for a command only a server can answer when there is none: "in
 /// this process" followed by "there is no server" is two lines that argue.
 pub fn target(args: &Args) -> Res<Target> {
-    let target = client::resolve(&args.choice)?;
+    let choice = match (&args.choice, args.command.as_str()) {
+        // Its client starts it once, at login perhaps before the service, and does not try again.
+        (Choice::Unset, "mcp") => &Choice::Awaited,
+        (choice, _) => choice,
+    };
+    let target = client::resolve(choice)?;
     if matches!(target, Target::Remote(_)) || !remote_only(&args.command) {
         eprintln!("{}", target.line());
     }

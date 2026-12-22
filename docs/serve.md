@@ -576,7 +576,9 @@ stdout, so Claude Code and the Claude app can hand the server a recording and
 read back what was said. Its one tool, `transcribe`, is `kvad transcribe FILE`
 as plain text, with `speakers` for who said what, and the same nothing kept.
 It reaches the server the way every command does, with the same key, and logs
-to stderr, because a stray line on stdout ends the session. Add it once:
+to stderr, because a stray line on stdout ends the session. It starts whether or
+not the server is up, since at login Claude may come first; until the server
+answers, a transcription fails and says so. Add it once:
 
 ```
 claude mcp add --scope user kvad -- kvad mcp

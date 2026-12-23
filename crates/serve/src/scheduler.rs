@@ -103,7 +103,7 @@ pub struct Loaded {
     /// number is this times the tokens actually held — see
     /// [`Resident::cached_tokens`].
     pub kv_bytes_per_token: usize,
-    /// `chat`, `image`, `video` or `speech`: which requests this model can
+    /// `chat`, `image`, `video`, `speech` or `voice`: which requests this model can
     /// answer.
     pub kind: Kind,
     /// For an image model, what a request that leaves a knob out gets.
@@ -115,7 +115,7 @@ pub struct Loaded {
 }
 
 /// What a model is for. Language models chat, image pipelines paint, video
-/// pipelines film, Whispers listen; and a request for one sent to another is
+/// pipelines film, Whispers listen, text-to-speech models speak; and a request for one sent to another is
 /// refused before it is queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +124,7 @@ pub enum Kind {
     Image,
     Video,
     Speech,
+    Voice,
 }
 
 impl Kind {
@@ -131,6 +132,7 @@ impl Kind {
     pub fn of_pipeline(pipeline: Option<&str>) -> Kind {
         match pipeline {
             Some(kvad::speech::PIPELINE) => Kind::Speech,
+            Some(kvad::voice::PIPELINE) => Kind::Voice,
             Some(p) if kvad::video::is_video_pipeline(p) => Kind::Video,
             Some(_) => Kind::Image,
             None => Kind::Chat,
@@ -266,6 +268,18 @@ pub enum Heard {
     Refused(String),
 }
 
+/// How much of a text has been said, or the recording.
+#[derive(Debug, Clone)]
+pub enum Said {
+    /// Another 160 ms is made. The answer goes out whole, so how far that is
+    /// is not passed on.
+    Progress,
+    Done(Box<kvad::voice::Spoken>),
+    Failed(String),
+    /// Asked for what the model cannot do, found once it tried.
+    Refused(String),
+}
+
 /// What one update of a live transcription came to.
 pub enum Listened {
     /// What it said, and the session, for the next update.
@@ -324,6 +338,7 @@ pub enum Work {
     Image,
     Video,
     Transcription,
+    Speech,
 }
 
 /// Whether a generation may be turned away for want of room.
@@ -447,6 +462,7 @@ enum Job {
     Paint { ticket: Ticket, on: Key, request: kvad::image::ImageRequest, out: tokio_mpsc::Sender<Stroke> },
     Film { ticket: Ticket, on: Key, request: kvad::video::VideoRequest, out: tokio_mpsc::Sender<Reel> },
     Transcribe { ticket: Ticket, on: Key, audio: Vec<f32>, request: kvad::speech::Request, out: tokio_mpsc::Sender<Heard> },
+    Speak { ticket: Ticket, on: Key, request: Box<kvad::voice::VoiceRequest>, out: tokio_mpsc::Sender<Said> },
     Listen {
         on: Key,
         session: Option<Box<kvad::speech::Live>>,
@@ -464,7 +480,8 @@ impl Job {
             | Job::Complete { ticket, .. }
             | Job::Paint { ticket, .. }
             | Job::Film { ticket, .. }
-            | Job::Transcribe { ticket, .. } => Some(ticket),
+            | Job::Transcribe { ticket, .. }
+            | Job::Speak { ticket, .. } => Some(ticket),
             _ => None,
         }
     }
@@ -494,6 +511,9 @@ impl Job {
             }
             Job::Transcribe { out, .. } => {
                 let _ = out.try_send(Heard::Failed(CANCELLED.into()));
+            }
+            Job::Speak { out, .. } => {
+                let _ = out.try_send(Said::Failed(CANCELLED.into()));
             }
             _ => {}
         }
@@ -1334,6 +1354,21 @@ impl Scheduler {
         Ok((id, rx))
     }
 
+    /// Say a text aloud on `on`, as [`Scheduler::paint`] makes an image: a
+    /// [`Said::Progress`] for every 160 ms of sound, then the recording.
+    pub fn speak(
+        &self,
+        who: Owner,
+        entry: Entry,
+        on: &Key,
+        request: kvad::voice::VoiceRequest,
+    ) -> Result<(u64, tokio_mpsc::Receiver<Said>), Refused> {
+        let (out, rx) = tokio_mpsc::channel(8);
+        let request = Box::new(request);
+        let id = self.generate(who, entry, Work::Speech, on, |ticket| Job::Speak { ticket, on: on.clone(), request, out })?;
+        Ok((id, rx))
+    }
+
     /// One update of a live transcription on `on`: `audio`, what has come
     /// since the last, pushed into `session`, and the window decoded again,
     /// or with `finish`, everything settled. `None` begins a session for
@@ -1586,6 +1621,27 @@ fn run(queue: Closing, loaders: Loaders, budget: Budget, shared: Shared) {
                 Box::new(move || drop(out))
             }
 
+            Job::Speak { ticket, on, request, out } => {
+                match slots.iter().find(|s| s.key == on) {
+                    // Nobody is waiting for it any more.
+                    _ if out.is_closed() => {}
+                    _ if ticket.stop.load(Ordering::Relaxed) => {
+                        let _ = out.blocking_send(Said::Failed(CANCELLED.into()));
+                    }
+                    Some(slot) => {
+                        shared.begin(ticket.id, &slot.engine.cancel);
+                        slot.engine.send(Cmd::Speak(request));
+                        drain_speak(&slot.engine.rx, &out, &ticket.stop, &slot.engine.cancel);
+                        touch(&on, clock, None);
+                    }
+                    None => {
+                        let _ = out.blocking_send(Said::Failed(missing(&on)));
+                    }
+                }
+                shared.finish(ticket.id);
+                Box::new(move || drop(out))
+            }
+
             Job::Transcribe { ticket, on, audio, request, out } => {
                 match slots.iter().find(|s| s.key == on) {
                     // Nobody is waiting for it any more.
@@ -1701,6 +1757,7 @@ fn drain_load(rx: &Receiver<Evt>, progress: &tokio_mpsc::Sender<Progress>) -> Re
                 image,
                 video,
                 speech,
+                voice,
             }) => {
                 return Ok(Loaded {
                     repo,
@@ -1714,6 +1771,7 @@ fn drain_load(rx: &Receiver<Evt>, progress: &tokio_mpsc::Sender<Progress>) -> Re
                     kv_bytes_per_token,
                     kind: match (&image, &video) {
                         _ if speech => Kind::Speech,
+                        _ if voice => Kind::Voice,
                         (Some(_), _) => Kind::Image,
                         (_, Some(_)) => Kind::Video,
                         _ => Kind::Chat,
@@ -2010,6 +2068,40 @@ fn drain_transcribe(rx: &Receiver<Evt>, out: &tokio_mpsc::Sender<Heard>, stop: &
     }
 }
 
+/// Forward a recording's progress, then the recording, as [`drain_film`]
+/// does a video's.
+fn drain_speak(rx: &Receiver<Evt>, out: &tokio_mpsc::Sender<Said>, stop: &AtomicBool, cancel: &AtomicBool) {
+    loop {
+        let said = match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if out.is_closed() || stop.load(Ordering::Relaxed) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            Ok(Evt::Speaking(_)) => Said::Progress,
+            Ok(Evt::Spoken(s)) => Said::Done(s),
+            Ok(Evt::Error(e)) => Said::Failed(e),
+            Ok(Evt::Refused(e)) => Said::Refused(e),
+            Ok(Evt::Status(message)) => Said::Failed(message),
+            Ok(_) => continue,
+            Err(_) => Said::Failed("the engine thread has stopped".into()),
+        };
+        // A frame comes every tenth of a second or so, and the wait above
+        // never times out: a stop is looked for here as well.
+        if stop.load(Ordering::Relaxed) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let last = !matches!(said, Said::Progress);
+        if out.blocking_send(said).is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if last {
+            return;
+        }
+    }
+}
+
 /// Forward a video's progress, then the video, as [`drain_paint`] does an
 /// image's.
 ///
@@ -2118,6 +2210,7 @@ mod tests {
         assert_eq!(Kind::of_pipeline(Some("FluxPipeline")), Kind::Image);
         assert_eq!(Kind::of_pipeline(Some(kvad::video::LTX_PIPELINE)), Kind::Video);
         assert_eq!(Kind::of_pipeline(Some(kvad::speech::PIPELINE)), Kind::Speech);
+        assert_eq!(Kind::of_pipeline(Some(kvad::voice::PIPELINE)), Kind::Voice);
     }
 
     fn roomy() -> Budget {

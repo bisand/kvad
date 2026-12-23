@@ -66,7 +66,8 @@ pub struct Model {
     /// too big at q8. A choice to offer: the default takes q4 instead.
     pub stream_at: Option<String>,
     /// `chat` for a language model, `image` for a text-to-image pipeline,
-    /// `video` for a text-to-video one, `speech` for a Whisper.
+    /// `video` for a text-to-video one, `speech` for a Whisper, `voice`
+    /// for a text-to-speech one.
     pub kind: crate::scheduler::Kind,
     /// The diffusers pipeline an image or video model is, by its
     /// `model_index.json` or, for LTX, its files.
@@ -444,6 +445,10 @@ pub fn default_backend(repo: Option<&str>) -> String {
     if let Some(p) = pipeline {
         return crate::engine::id_of(crate::engine::preferred_pipeline(&p));
     }
+    // Known by name before it is pulled: its config has no `model_type`.
+    if repo.is_some_and(|r| r.eq_ignore_ascii_case(kvad::voice::DEFAULT_MODEL)) {
+        return crate::engine::id_of(crate::engine::preferred_pipeline(kvad::voice::PIPELINE));
+    }
     backend_for(repo, hub::remote_model_type)
 }
 
@@ -598,7 +603,7 @@ pub struct SearchQuery {
     q: String,
     #[serde(default)]
     limit: Option<usize>,
-    /// text, speech, image or video; text when absent.
+    /// text, speech, image, video or voice; text when absent.
     #[serde(default)]
     kind: Option<String>,
 }
@@ -670,7 +675,7 @@ pub async fn search(
     let wanted = match query.kind.as_deref() {
         None | Some("") => hub::Wanted::Text,
         Some(k) => hub::Wanted::parse(k)
-            .ok_or_else(|| Fail::bad(format!("`{k}` is not a kind; ask for text, speech, image or video")))?,
+            .ok_or_else(|| Fail::bad(format!("`{k}` is not a kind; ask for text, speech, image, video or voice")))?,
     };
     let (results, local) =
         blocking(move || Ok((hub::search(&q, limit, wanted)?, hub::local_models()))).await?;

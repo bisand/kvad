@@ -543,11 +543,13 @@ pub enum Wanted {
     Speech,
     Image,
     Video,
+    /// Text to speech.
+    Voice,
 }
 
 impl Wanted {
-    pub const ALL: [(&'static str, Wanted); 4] =
-        [("text", Wanted::Text), ("speech", Wanted::Speech), ("image", Wanted::Image), ("video", Wanted::Video)];
+    pub const ALL: [(&'static str, Wanted); 5] =
+        [("text", Wanted::Text), ("speech", Wanted::Speech), ("image", Wanted::Image), ("video", Wanted::Video), ("voice", Wanted::Voice)];
 
     pub fn parse(s: &str) -> Option<Wanted> {
         Wanted::ALL.iter().find(|(n, _)| n.eq_ignore_ascii_case(s.trim())).map(|&(_, w)| w)
@@ -563,6 +565,7 @@ impl Wanted {
             Wanted::Speech => &["automatic-speech-recognition"],
             Wanted::Image => &["text-to-image"],
             Wanted::Video => &["text-to-video", "image-to-video"],
+            Wanted::Voice => &["text-to-speech"],
         }
     }
 
@@ -578,6 +581,9 @@ impl Wanted {
                 .filter(|c| crate::pipeline::PIPELINES.contains(c))
                 .map(str::to_string),
             Wanted::Video => id.eq_ignore_ascii_case(crate::video::LTX_REPO).then(|| crate::video::LTX_PIPELINE.to_string()),
+            // By name: its config says what it is under a key the Hub's
+            // listing leaves out.
+            Wanted::Voice => id.eq_ignore_ascii_case(crate::voice::DEFAULT_MODEL).then(|| crate::voice::PIPELINE.to_string()),
         }
     }
 }
@@ -1092,7 +1098,8 @@ pub fn model_file(model_dir: &Path, name: &str) -> Option<PathBuf> {
 ///
 /// A Whisper is not a pipeline either, and has no index; but it is not a
 /// language model, and this is where a server asks what a model is for. So
-/// its `model_type` names it [`crate::speech::PIPELINE`].
+/// its `model_type` names it [`crate::speech::PIPELINE`]. Nor is a VoxCPM2,
+/// which its config's `architecture` names [`crate::voice::PIPELINE`].
 pub fn pipeline(model: &LocalModel) -> Option<String> {
     match &model.gguf {
         // LTX-2.5 is known by its DiT's file, which a GGUF of that DiT is
@@ -1253,7 +1260,11 @@ fn holds_weights(model_dir: &Path) -> bool {
 
 fn pipeline_in(dir: &Path) -> Option<String> {
     let Some(index) = model_file(dir, "model_index.json") else {
-        return model_file(dir, crate::video::LTX_DENOISER).map(|_| crate::video::LTX_PIPELINE.to_string());
+        if model_file(dir, crate::video::LTX_DENOISER).is_some() {
+            return Some(crate::video::LTX_PIPELINE.to_string());
+        }
+        let config = crate::weights::read_json(&find_config(dir)?).ok()?;
+        return crate::voice::is_voice_config(&config).then(|| crate::voice::PIPELINE.to_string());
     };
     let json = crate::weights::read_json(&index).ok()?;
     json.get("_class_name")?.as_str().map(str::to_string)
@@ -1445,6 +1456,22 @@ mod tests {
         assert_eq!(cache_dir_from(None, p("/h"), p("/d")), PathBuf::from("/h/hub"));
         assert_eq!(cache_dir_from(None, None, p("/d")), PathBuf::from("/d/huggingface/hub"));
         assert_eq!(cache_dir_from(None, None, None), dirs_home().join(".cache/huggingface/hub"));
+    }
+
+    /// VoxCPM2's config says what it is under `architecture`, with no
+    /// `model_type` and no `model_index.json`; a language model's is no
+    /// pipeline at all.
+    #[test]
+    fn a_text_to_speech_model_is_known_by_its_configs_architecture() {
+        let dir = std::env::temp_dir().join(format!("kvad-hub-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rev = dir.join("snapshots/abc");
+        std::fs::create_dir_all(&rev).unwrap();
+        std::fs::write(rev.join("config.json"), r#"{"model_type": "llama"}"#).unwrap();
+        assert_eq!(pipeline_in(&dir), None);
+        std::fs::write(rev.join("config.json"), r#"{"architecture": "voxcpm2"}"#).unwrap();
+        assert_eq!(pipeline_in(&dir).as_deref(), Some(crate::voice::PIPELINE));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// LTX-2.5 has no `model_index.json`, and is known by its DiT's file in

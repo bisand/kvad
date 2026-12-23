@@ -145,6 +145,13 @@ pub fn loader() -> Loader {
                     Backend::Gpu(mode) => gpu::listen(repo, mode, progress, watch),
                 };
             }
+            // Text to speech has no CPU implementation (docs/voice-plan.md).
+            if kvad::voice::is_voice_fetching(repo, watch) {
+                return match backend {
+                    Backend::Cpu(_) => Err(format!("{repo} reads text aloud, which is done on the GPU only; load it at a gpu backend").into()),
+                    Backend::Gpu(mode) => gpu::speak(repo, mode, progress, watch),
+                };
+            }
             // An image pipeline is not a language model at any precision,
             // and has no CPU implementation at all; see docs/image-plan.md.
             // Nor has a video pipeline. Video is asked first, because it
@@ -173,7 +180,7 @@ pub fn loader() -> Loader {
     #[cfg(not(feature = "gpu"))]
     {
         let mut cpu = kvad::service::cpu_loader();
-        Box::new(move |repo, backend, progress, watch| match kvad::speech::is_whisper_fetching(repo, watch) {
+        Box::new(move |repo, backend, progress, watch| match kvad::speech::is_whisper_fetching(repo, watch) || kvad::voice::is_voice_fetching(repo, watch) {
             true => cpu(repo, backend, progress, watch),
             false => match across(repo, backend, progress, watch) {
                 Some(loaded) => loaded,
@@ -291,7 +298,7 @@ pub fn parse(id: &str) -> Option<Backend> {
 pub const STREAMED: Backend = Backend::Gpu(kvad::service::GpuMode::Q8Streamed);
 
 /// Whether this build can load a pipeline of this class: an image
-/// pipeline's, a video pipeline's, or Whisper's.
+/// pipeline's, a video pipeline's, Whisper's, or VoxCPM2's.
 ///
 /// A DiT trained by nervus is one in every build: it draws on the CPU. So is
 /// a Whisper, which listens on it.
@@ -300,7 +307,7 @@ pub fn implements(pipeline: &str) -> bool {
         return true;
     }
     #[cfg(feature = "gpu")]
-    return kvad_gpu::image::PIPELINES.contains(&pipeline) || kvad_gpu::video::ltx::PIPELINES.contains(&pipeline);
+    return kvad_gpu::image::PIPELINES.contains(&pipeline) || kvad_gpu::video::ltx::PIPELINES.contains(&pipeline) || pipeline == kvad::voice::PIPELINE;
     #[cfg(not(feature = "gpu"))]
     false
 }
@@ -308,7 +315,7 @@ pub fn implements(pipeline: &str) -> bool {
 /// The pipelines this build implements, for a message.
 pub fn pipelines() -> String {
     #[cfg(feature = "gpu")]
-    return kvad_gpu::image::PIPELINES.iter().chain(&kvad_gpu::video::ltx::PIPELINES).chain(&[kvad::dit::PIPELINE, kvad::dit::CLIP_PIPELINE, kvad::speech::PIPELINE]).copied().collect::<Vec<_>>().join(", ");
+    return kvad_gpu::image::PIPELINES.iter().chain(&kvad_gpu::video::ltx::PIPELINES).chain(&[kvad::dit::PIPELINE, kvad::dit::CLIP_PIPELINE, kvad::speech::PIPELINE, kvad::voice::PIPELINE]).copied().collect::<Vec<_>>().join(", ");
     #[cfg(not(feature = "gpu"))]
     format!("{}, {}, {}", kvad::dit::PIPELINE, kvad::dit::CLIP_PIPELINE, kvad::speech::PIPELINE)
 }
@@ -324,6 +331,8 @@ pub fn pipelines() -> String {
 /// and leave room for nothing else.
 ///
 /// LTX-2.5 runs at q8 or not at all: its DiT is 42 GB in bf16.
+///
+/// VoxCPM2 gets bf16: it is 4.6 GB, and q8 is no faster (docs/voice-plan.md).
 ///
 /// A Whisper gets the GPU at q8 where there is one. On nb-whisper-large and
 /// the 85 seconds of `king.mp3` that is 11× the CPU at q8 and 17× at f32
@@ -397,6 +406,9 @@ pub fn pipeline_weight_bytes(repo: &str, backend: Backend) -> Option<u64> {
     }
     #[cfg(feature = "gpu")]
     if let Backend::Gpu(mode) = backend {
+        if kvad::voice::is_voice(repo) {
+            return kvad_gpu::voice::weight_bytes(&kvad::voice::Files::local(repo)?, gpu::quant(mode));
+        }
         if kvad_gpu::video::ltx::is_pipeline(repo) {
             return kvad_gpu::video::ltx::weight_bytes(repo, gpu::quant(mode));
         }
@@ -580,6 +592,16 @@ mod gpu {
         watch: &Watcher,
     ) -> Result<Model, Box<dyn std::error::Error>> {
         Ok(Model::Speech(Box::new(kvad_gpu::speech::load(repo, kvad_gpu::speech::DENSE, quant(mode), progress, watch)?)))
+    }
+
+    /// Text to speech on the GPU.
+    pub fn speak(
+        repo: &str,
+        mode: GpuMode,
+        progress: &mut dyn FnMut(&str),
+        watch: &Watcher,
+    ) -> Result<Model, Box<dyn std::error::Error>> {
+        Ok(Model::Voice(kvad_gpu::voice::load(repo, quant(mode), progress, watch)?))
     }
 
     pub fn film(

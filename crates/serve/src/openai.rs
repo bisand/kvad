@@ -73,12 +73,13 @@ pub async fn models(_: Identity, St(state): St<State>) -> Result<Json<serde_json
                     Kind::Image => "image",
                     Kind::Video => "video",
                     Kind::Speech => "speech",
+                    Kind::Voice => "voice",
                 };
                 (m.id.clone(), trained, takes_tools(&m), kind)
             }
         };
         // A language model is one this build has an architecture for; an
-        // image, video or speech model is one whose pipeline it implements.
+        // image, video, speech or voice model is one whose pipeline it implements.
         let runs = |m: &kvad::hub::LocalModel| {
             m.complete
                 && match kvad::hub::pipeline(m) {
@@ -575,6 +576,7 @@ fn noun(kind: Kind) -> &'static str {
         Kind::Image => "image",
         Kind::Video => "video",
         Kind::Speech => "speech",
+        Kind::Voice => "text-to-speech",
     }
 }
 
@@ -584,7 +586,8 @@ fn wrong_kind(name: &str, is: Kind) -> Fail {
         Kind::Image => format!("{name} makes images; ask it at /v1/images/generations"),
         Kind::Video => format!("{name} makes videos; ask it at /v1/videos"),
         Kind::Speech => format!("{name} transcribes speech; ask it at /v1/audio/transcriptions"),
-        Kind::Chat => format!("{name} is a language model; it answers /v1/chat/completions, not image, video or speech requests"),
+        Kind::Voice => format!("{name} reads text aloud; ask it at /v1/audio/speech"),
+        Kind::Chat => format!("{name} is a language model; it answers /v1/chat/completions, not image, video, speech or voice requests"),
     })
 }
 

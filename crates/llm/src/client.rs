@@ -747,11 +747,18 @@ impl Remote {
     /// download cut short leaves no file that looks whole. The bytes
     /// written come back.
     pub fn download(&self, path: &str, to: &std::path::Path) -> Res<u64> {
-        let response = self.send("get", path, None, "*/*")?;
+        self.save("get", path, None, to).map(|(written, _)| written)
+    }
+
+    /// [`Remote::download`], for any request whose answer is a file; its
+    /// headers come back too.
+    pub fn save(&self, method: &str, path: &str, body: Option<Body>, to: &std::path::Path) -> Res<(u64, ureq::http::HeaderMap)> {
+        let response = self.send(method, path, body, "*/*")?;
         if response.status().as_u16() >= 400 {
             read_reply(response, path)?;
             return Err(format!("{path} failed").into());
         }
+        let headers = response.headers().clone();
         let aside = to.with_extension("part");
         let written = (|| {
             let mut file = std::fs::File::create(&aside)?;
@@ -759,7 +766,7 @@ impl Remote {
             std::fs::rename(&aside, to)?;
             Ok::<u64, std::io::Error>(n)
         })();
-        written.map_err(|e| {
+        written.map(|n| (n, headers)).map_err(|e| {
             let _ = std::fs::remove_file(&aside);
             format!("could not write {}: {e}", to.display()).into()
         })
@@ -1080,6 +1087,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("get", "/v1/videos/{id}/events", "kvad videos make, kvad videos watch"),
     ("delete", "/v1/videos/{id}", "kvad videos rm"),
     ("get", "/v1/videos/{id}/content", "kvad videos get, kvad videos make"),
+    ("post", "/v1/audio/speech", "kvad speak"),
     ("post", "/v1/audio/transcriptions", "kvad transcribe"),
     ("post", "/v1/audio/translations", "kvad transcribe --translate"),
 ];

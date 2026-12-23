@@ -82,6 +82,7 @@ pub fn routes() -> Router<State> {
         .merge(crate::images::routes())
         .merge(crate::videos::routes())
         .merge(crate::speech::routes())
+        .merge(crate::voice::routes())
         .merge(crate::realtime::routes())
         .merge(crate::takes::routes())
         .merge(crate::settings::routes())

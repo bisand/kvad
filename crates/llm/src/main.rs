@@ -11,6 +11,7 @@
 //!     kvad info [--model R]  read the config without downloading weights
 //!     kvad run  [--model R] [--prompt TEXT]
 //!     kvad chat [--model R] [--system TEXT]
+//!     kvad speak TEXT        a recording of a text, from a server
 //!     kvad serve [...]       the HTTP server and web UI
 //!     kvad service ...       that server as a service that starts at login
 //!     kvad help [COMMAND]    every command, or what one takes
@@ -101,7 +102,7 @@ struct Args {
     /// `kvad users edit --password`: set a new one.
     password: bool,
     k: Option<usize>,
-    /// `search --kind`: text, speech, image or video.
+    /// `search --kind`: text, speech, image, video or voice.
     kind: Option<String>,
     window: Option<usize>,
     rounds: Option<usize>,
@@ -202,6 +203,10 @@ struct Args {
     word_times: bool,
     /// `transcribe --speakers`: who says what.
     speakers: bool,
+    /// `speak` only: the voice in words, or a recording of it and its words.
+    voice: Option<String>,
+    like: Option<String>,
+    transcript: Option<String>,
 }
 
 impl Default for Args {
@@ -301,6 +306,9 @@ impl Default for Args {
             live: false,
             word_times: false,
             speakers: false,
+            voice: None,
+            like: None,
+            transcript: None,
         }
     }
 }
@@ -309,7 +317,7 @@ impl Default for Args {
 const POSITIONAL: &[&str] = &[
     "search", "pull", "use", "rm", "cache", "crawl", "diarize", "info", "train", "load", "unload", "cancel",
     "tokenize", "service", "conversations", "jobs", "datasets", "tune", "evals", "bench", "metrics",
-    "auth", "users", "sessions", "keys", "api", "images", "videos", "cluster", "transcribe", "remote", "devices",
+    "auth", "users", "sessions", "keys", "api", "images", "videos", "cluster", "transcribe", "speak", "remote", "devices",
 ];
 
 /// Flags that stand alone, and the short spellings some of them have.
@@ -486,6 +494,9 @@ fn parse_from(argv: Vec<String>) -> Args {
             "--stream-mb" => a.stream_mb = Some(num() as usize),
             "--tokens" => a.tokens = Some(num() as usize),
             "--language" => a.language = Some(value.clone()),
+            "--voice" => a.voice = Some(value.clone()),
+            "--like" => a.like = Some(value.clone()),
+            "--transcript" => a.transcript = Some(value.clone()),
             "--format" => a.format = Some(value.clone()),
             // In the table and not in this match: the test in `cli::spec`
             // that holds the two together has been broken.
@@ -1356,6 +1367,10 @@ fn pull(args: Args) -> Res<()> {
         return Ok(());
     }
 
+    if kvad::voice::pull(&repo, &watch)? {
+        return pulled_for_a_server(&repo);
+    }
+
     // Read the config first: no point downloading gigabytes for an
     // architecture we cannot run. A repo with no config, whose only model
     // is a checkpoint file, is asked of the Hub only then.
@@ -1397,6 +1412,10 @@ fn pull(args: Args) -> Res<()> {
 fn pulled_for_a_server(name: &str) -> Res<()> {
     if let Some(local) = hub::find_local(name) {
         println!("  {} on disk", hub::human_bytes(local.bytes));
+    }
+    if kvad::voice::is_voice(name) {
+        println!("\nread something aloud with:  kvad speak \"…\" --model {name}   (with kvad-serve running)");
+        return Ok(());
     }
     let video = kvad::gguf::local(name).and_then(|g| g.base).is_some_and(|b| b.eq_ignore_ascii_case(kvad::video::LTX_REPO));
     match (kvad::lora::local(name).is_some() && kvad::checkpoint::local(name).is_none(), video) {

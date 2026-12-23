@@ -804,7 +804,7 @@ fn picture(f: &Fields) -> Result<Option<Vec<u8>>, Fail> {
             let url = match &v {
                 Value::String(u) => u.clone(),
                 Value::Object(o) if o.contains_key("file_id") => {
-                    return Err(Fail::bad("input_reference.file_id: there is no Files API here; send the picture itself, as a file or a data: URL"))
+                    return Err(Fail::bad("input_reference.file_id: there is no Files API here; send the file itself, uploaded or a data: URL"))
                 }
                 Value::Object(o) => o.get("image_url").and_then(Value::as_str).map(str::to_string).ok_or_else(|| Fail::bad("input_reference wants an image_url"))?,
                 _ => return Err(Fail::bad("input_reference is a file, or {\"image_url\": \"data:…\"}")),
@@ -827,7 +827,7 @@ pub(crate) fn data_url(url: &str, what: &str) -> Result<Vec<u8>, Fail> {
     use base64::Engine;
     let Some(rest) = url.strip_prefix("data:") else {
         return Err(Fail::bad(match url.starts_with("http:") || url.starts_with("https:") {
-            true => format!("{what}: this server fetches nothing on a client's behalf; send the picture itself, as a file or a data: URL"),
+            true => format!("{what}: this server fetches nothing on a client's behalf; send the file itself, uploaded or a data: URL"),
             false => format!("{what} is not a data: URL"),
         }));
     };

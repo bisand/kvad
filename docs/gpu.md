@@ -386,6 +386,19 @@ enough to change a word, where f16 changes none. The numbers, and the speed
 against the CPU (gpu-q8 is 11× cpu-q8 on large), are in
 [`docs/speech-plan.md`](speech-plan.md#on-the-gpu).
 
+## Speaking, which is a language model that writes sound
+
+```bash
+kvad speak "Båten er ikke ferdig." --voice "a gruff middle-aged woman, a shipwright" --out tora.wav
+```
+
+[`voice.rs`](../crates/gpu/src/voice.rs) is VoxCPM2: a language model whose
+next "token" is 160 ms of sound, drawn by a small diffusion transformer in ten
+steps, and an audio VAE that makes 48 kHz of it. Like the image models it has
+no CPU version. It speaks in about half the time the speech lasts, at bf16, in
+6 GB. How it was checked, why bf16, and how its PyTorch pickle is read without
+running it are in [`docs/voice-plan.md`](voice-plan.md).
+
 ## Pictures, which are not tokens
 
 ```bash

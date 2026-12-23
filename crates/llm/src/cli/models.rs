@@ -123,7 +123,7 @@ pub fn ps(remote: &Remote, args: &Args) -> Res<()> {
                 // for anything else, what it is for is the note.
                 match r["kind"].as_str() {
                     Some("chat") | None if r["instruct"] == false => notes.push("base model"),
-                    Some(kind @ ("image" | "video" | "speech")) => notes.push(kind),
+                    Some(kind @ ("image" | "video" | "speech" | "voice")) => notes.push(kind),
                     _ => {}
                 }
                 if r["tools"] == true {
@@ -288,6 +288,7 @@ pub fn pull(remote: &Remote, args: &Args) -> Res<()> {
             Some("video lora") => println!("\napply it with:  kvad videos make \"…\" --lora {repo}"),
             Some("image") => println!("\nmake a picture with:  kvad images make \"…\" --model {repo}"),
             Some("video") => println!("\nmake a video with:  kvad videos make \"…\" --model {repo}"),
+            Some("voice") => println!("\nread something aloud with:  kvad speak \"…\" --model {repo}"),
             _ => println!("\nrun it with:  kvad run --model {repo}"),
         },
     }
@@ -1093,6 +1094,59 @@ pub fn transcribe(remote: &Remote, args: &Args) -> Res<()> {
             "error" => return Err(out::s(&data["error"]).into()),
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// `kvad speak`: a text read aloud by the server's text-to-speech model, as
+/// a WAV file.
+pub fn speak(remote: &Remote, args: &Args) -> Res<()> {
+    let text = match (&args.prompt, args.words.is_empty()) {
+        (Some(p), _) => p.clone(),
+        (None, false) => args.words.join(" "),
+        (None, true) => {
+            eprintln!("usage: kvad speak TEXT [--voice DESCRIPTION] [--like FILE [--transcript TEXT]] [--seed N] [--out FILE.wav]");
+            std::process::exit(2);
+        }
+    };
+    let mut body = json!({ "input": text, "response_format": "wav" });
+    if let Some(v) = &args.voice {
+        body["instructions"] = json!(v);
+    }
+    if let Some(path) = &args.like {
+        let bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        body["reference"] = json!(format!("data:application/octet-stream;base64,{}", kvad::client::encode_base64(&bytes)));
+    }
+    if let Some(t) = &args.transcript {
+        body["reference_text"] = json!(t);
+    }
+    if args.seed_given {
+        body["seed"] = json!(args.seed);
+    }
+    if let Some(n) = args.steps {
+        body["steps"] = json!(n);
+    }
+    if let Some(g) = args.guidance {
+        body["guidance_scale"] = json!(g);
+    }
+    // Loaded first, with its progress shown. The active model is a language
+    // model, so with none named it is the one there is.
+    let named = Args { model: Some(args.model.clone().unwrap_or_else(|| kvad::voice::DEFAULT_MODEL.into())), backend: args.backend.clone(), ..Args::default() };
+    body["model"] = json!(out::s(&ready(remote, &named)?["id"]));
+
+    let to = args.out.clone().unwrap_or_else(|| "speech.wav".into());
+    let started = std::time::Instant::now();
+    let (bytes, headers) = remote.save("post", "/v1/audio/speech", Some(Body::Json(&body)), std::path::Path::new(&to))?;
+    let took = started.elapsed().as_secs_f64();
+    let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    // 48 kHz of two bytes, after a header of 44.
+    let seconds = bytes.saturating_sub(44) as f64 / 96_000.0;
+    match args.json {
+        true => out::json(&json!({ "file": to, "seconds": seconds, "took": took, "seed": said("x-kvad-seed").parse::<u64>().ok(), "finished": said("x-kvad-finished") != "false" })),
+        false => eprintln!("wrote {to}: {seconds:.1} s of speech in {took:.1} s, seed {}", said("x-kvad-seed")),
+    }
+    if said("x-kvad-finished") == "false" {
+        eprintln!("the model did not end this text by itself; listen to it, and try another --seed if it runs on");
     }
     Ok(())
 }

@@ -125,6 +125,18 @@ const TRANSCRIBE: &[Flag] = &[
     BACKEND,
 ];
 
+const SPEAK: &[Flag] = &[
+    f("--voice", "DESCRIPTION", Kind::Text, "the voice in words: who is speaking, and how"),
+    f("--like", "FILE", Kind::File, "a recording of the voice to speak in, a few seconds of it"),
+    f("--transcript", "TEXT", Kind::Text, "what is said in --like, word for word: the closest likeness"),
+    f("--out", "FILE", Kind::File, "where to write the WAV (default speech.wav)"),
+    f("--seed", "N", Kind::Text, "make the same recording again (default: a new one each time)"),
+    f("--steps", "N", Kind::Text, "diffusion steps for each 160 ms (default 10)"),
+    f("--guidance", "F", Kind::Text, "how hard to push towards the text (default 2)"),
+    f("--model", "MODEL", Kind::Model(Want::Any), "the text-to-speech model (default openbmb/VoxCPM2)"),
+    BACKEND,
+];
+
 const LORA: Flag = f("--lora", "NAME[:SCALE]", Kind::Lora, "apply a LoRA, at SCALE if given (default 1); as often as you like");
 
 // ---------------------------------------------------------------------------
@@ -149,6 +161,7 @@ pub const COMMANDS: &[Command] = &[
             ("speech", "speech recognition"),
             ("image", "image generation"),
             ("video", "video generation"),
+            ("voice", "text to speech"),
         ]), "what kind of model to look for")]],
         usage: None,
         notes: "The STATUS column is the answer to \"can I run this\": whether it is a chat or a\n\
@@ -369,6 +382,32 @@ pub const COMMANDS: &[Command] = &[
             "kvad videos make \"waves break against a lighthouse at dusk\" --seconds 3",
             "kvad videos make \"a paper boat in the rain\" --image boat.png --out boat.mp4",
             "kvad videos watch 63",
+        ],
+    },
+    Command {
+        name: "speak",
+        group: Group::Make,
+        args: "TEXT",
+        about: "read a text aloud, in a voice described or copied",
+        server: true,
+        routed: true,
+        words: &[Kind::Text],
+        subs: &[],
+        flags: &[SPEAK],
+        usage: None,
+        notes: "VoxCPM2 speaks thirty languages, Norwegian among them, and finds out which from\n\
+                the text. It has no list of voices. --voice describes one, and the same words\n\
+                give the same kind of voice each time, not the same person.\n\n\
+                So for a voice that stays the same from line to line, describe it once, keep\n\
+                the best recording, and give that as --like for every other line, with what it\n\
+                says as --transcript. With --like and no --transcript, --voice says how to\n\
+                speak. Use only a voice you have the right to use.\n\n\
+                It writes a WAV, 48 kHz mono, and runs on the server's GPU. The seed it prints\n\
+                makes the same recording again.",
+        examples: &[
+            "kvad pull openbmb/VoxCPM2",
+            "kvad speak \"Båten er ikke ferdig.\" --voice \"a gruff middle-aged woman, a shipwright\" --out tora.wav",
+            "kvad speak \"Kom tilbake i morgen.\" --like tora.wav --transcript \"Båten er ikke ferdig.\" --out tora-2.wav",
         ],
     },
     Command {

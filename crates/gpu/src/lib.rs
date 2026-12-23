@@ -29,6 +29,9 @@
 //! [`speech`] is Whisper, the CPU engine's encoder-decoder on Metal, driven
 //! by the same decoding loop as the CPU's (`kvad::speech::Model`).
 //!
+//! [`voice`] is VoxCPM2, text to speech: four transformers and an audio
+//! decoder, behind [`kvad::voice::Speaker`].
+//!
 //! [`image`] is the other thing this crate does, and the one thing in the
 //! engine with no CPU version: text-to-image pipelines, which are convolution
 //! stacks and so live where the convolutions are. They are not sessions —
@@ -64,3 +67,4 @@ pub mod qcache;
 pub mod speech;
 mod uncached;
 pub mod video;
+pub mod voice;

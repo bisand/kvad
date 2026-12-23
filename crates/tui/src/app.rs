@@ -227,6 +227,8 @@ impl App {
             | Evt::Filmed(_)
             | Evt::Transcribing(_)
             | Evt::Transcribed(_)
+            | Evt::Speaking(_)
+            | Evt::Spoken(_)
             | Evt::Listened(..)
             | Evt::Refused(_)
             // One conversation at a time here: nothing is sent to run beside

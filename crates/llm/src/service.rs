@@ -129,6 +129,10 @@ pub enum Cmd {
     /// reporting each 30-second window as [`Evt::Transcribing`] and ending
     /// with [`Evt::Transcribed`]. Only a Whisper can.
     Transcribe { audio: Vec<f32>, request: crate::speech::Request },
+    /// Say a text aloud, reporting the sound as it grows as
+    /// [`Evt::Speaking`] and ending with [`Evt::Spoken`]. Only a
+    /// text-to-speech model can.
+    Speak(Box<crate::voice::VoiceRequest>),
     /// One update of a live transcription ([`crate::speech::Live`]): the
     /// audio that has come since the last pushed into the session, and the
     /// window decoded again, or with `finish`, everything in it settled.
@@ -144,6 +148,7 @@ pub enum Model {
     Image(Box<dyn Painter>),
     Video(Box<dyn Director>),
     Speech(Box<crate::speech::Transcriber>),
+    Voice(Box<dyn crate::voice::Speaker>),
 }
 
 impl From<Llm> for Model {
@@ -302,6 +307,8 @@ pub enum Evt {
         /// A Whisper, which has no knobs to report and is told apart by
         /// this alone.
         speech: bool,
+        /// A text-to-speech model, told apart the same way.
+        voice: bool,
     },
     /// No model is loaded any more, and what was loaded is named.
     Unloaded(String),
@@ -327,6 +334,9 @@ pub enum Evt {
     /// A window of a recording, done, and the stretches of text it added.
     Transcribing(crate::speech::Progress),
     Transcribed(Box<crate::speech::Transcript>),
+    /// How much of a text has been said, and then the recording.
+    Speaking(crate::voice::Progress),
+    Spoken(Box<crate::voice::Spoken>),
     /// A live transcription's update, and the session to send with the
     /// next.
     Listened(Box<crate::speech::Live>, crate::speech::Update),
@@ -368,11 +378,15 @@ pub fn cpu_loader() -> Loader {
         // backend is there for it.
         Backend::Gpu(_) if crate::speech::is_whisper_fetching(repo, watch) => Err(WHISPER_ON_CPU.into()),
         Backend::Cpu(precision) => Llm::load_watched(repo, precision, progress, watch).map(Model::from),
+        _ if crate::voice::is_voice_fetching(repo, watch) => Err(VOICE_ON_GPU.into()),
         Backend::Gpu(_) => {
             Err("this build has no GPU backend; pick a CPU precision instead".into())
         }
     })
 }
+
+/// What a build with no GPU says of a text-to-speech model.
+const VOICE_ON_GPU: &str = "this model reads text aloud, which is done on the GPU only, and this build has no GPU backend";
 
 /// What a Whisper asked for at a GPU backend is told by a build with none.
 const WHISPER_ON_CPU: &str =
@@ -450,13 +464,14 @@ enum Held {
     Image { repo: String, painter: Box<dyn Painter> },
     Video { repo: String, director: Box<dyn Director> },
     Speech { repo: String, transcriber: Box<crate::speech::Transcriber> },
+    Voice { repo: String, speaker: Box<dyn crate::voice::Speaker> },
 }
 
 impl Held {
     fn repo(&self) -> &str {
         match self {
             Held::Text(s) => &s.llm.repo,
-            Held::Image { repo, .. } | Held::Video { repo, .. } | Held::Speech { repo, .. } => repo,
+            Held::Image { repo, .. } | Held::Video { repo, .. } | Held::Speech { repo, .. } | Held::Voice { repo, .. } => repo,
         }
     }
 
@@ -468,6 +483,7 @@ impl Held {
             Held::Image { repo, .. } => format!("{repo} makes images; ask it at /v1/images/generations"),
             Held::Video { repo, .. } => format!("{repo} makes videos; ask it at /v1/videos"),
             Held::Speech { repo, .. } => format!("{repo} transcribes speech; ask it at /v1/audio/transcriptions"),
+            Held::Voice { repo, .. } => format!("{repo} reads text aloud; ask it at /v1/audio/speech"),
         }
     }
 
@@ -486,6 +502,10 @@ impl Held {
             Held::Speech { repo, .. } => Err(format!(
                 "{repo} transcribes speech; it cannot chat, complete, tokenize or score. \
                  Send it a recording instead (POST /v1/audio/transcriptions)."
+            )),
+            Held::Voice { repo, .. } => Err(format!(
+                "{repo} reads text aloud; it cannot chat, complete, tokenize or score. \
+                 Give it something to say instead (POST /v1/audio/speech)."
             )),
         }
     }
@@ -630,6 +650,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Evt>, cancel: Arc<AtomicBool>, mut load:
                             image: Some(painter.defaults()),
                             video: None,
                             speech: false,
+                            voice: false,
                         });
                         // Not made the active model: that is what `kvad run`
                         // talks to when it is not told, and it cannot talk
@@ -651,6 +672,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Evt>, cancel: Arc<AtomicBool>, mut load:
                             image: None,
                             video: Some(director.defaults()),
                             speech: false,
+                            voice: false,
                         });
                         // Not the active model either, for the same reason.
                         session = Some(Held::Video { repo, director });
@@ -670,10 +692,31 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Evt>, cancel: Arc<AtomicBool>, mut load:
                             image: None,
                             video: None,
                             speech: true,
+                            voice: false,
                         });
                         // Not the active model either: `kvad run` cannot
                         // talk to it.
                         session = Some(Held::Speech { repo, transcriber });
+                        let _ = tx.send(Evt::Local(hub::local_models()));
+                    }
+                    Ok(Model::Voice(speaker)) => {
+                        let _ = tx.send(Evt::Loaded {
+                            repo: repo.clone(),
+                            summary: speaker.summary(),
+                            params: speaker.params(),
+                            instruct: false,
+                            tools: false,
+                            backend: speaker.backend(),
+                            weight_bytes: speaker.weight_bytes(),
+                            n_ctx: 0,
+                            kv_bytes_per_token: 0,
+                            image: None,
+                            video: None,
+                            speech: false,
+                            voice: true,
+                        });
+                        // Not the active model either, for the same reason.
+                        session = Some(Held::Voice { repo, speaker });
                         let _ = tx.send(Evt::Local(hub::local_models()));
                     }
                     Ok(Model::Text(llm)) => {
@@ -693,6 +736,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Evt>, cancel: Arc<AtomicBool>, mut load:
                             image: None,
                             video: None,
                             speech: false,
+                            voice: false,
                         });
                         let _ = hub::State::set_active(&repo);
                         let d = Sampling::default();
@@ -862,6 +906,37 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Evt>, cancel: Arc<AtomicBool>, mut load:
                         let _ = tx.send(Evt::Filmed(Box::new(f)));
                     }
                     Err(e) => fail(e),
+                }
+            }
+
+            Cmd::Speak(request) => {
+                let speaker = match session.as_mut() {
+                    None => {
+                        say("no model loaded");
+                        continue;
+                    }
+                    Some(Held::Voice { speaker, .. }) => speaker,
+                    Some(other) => {
+                        fail(other.cannot("read text aloud").into());
+                        continue;
+                    }
+                };
+                cancel.store(false, Ordering::Relaxed);
+                let tx2 = tx.clone();
+                let cancel2 = Arc::clone(&cancel);
+                let spoken = speaker.speak(&request, &mut |p| {
+                    tx2.send(Evt::Speaking(p)).is_ok() && !cancel2.load(Ordering::Relaxed)
+                });
+                match spoken {
+                    Ok(s) => {
+                        let _ = tx.send(Evt::Spoken(Box::new(s)));
+                    }
+                    Err(e) => match e.downcast_ref::<crate::image::Refused>() {
+                        Some(r) => {
+                            let _ = tx.send(Evt::Refused(r.0.clone()));
+                        }
+                        None => fail(e),
+                    },
                 }
             }
 

@@ -76,4 +76,5 @@ pub mod spec;
 pub mod tensor;
 pub mod train;
 pub mod video;
+pub mod voice;
 pub mod weights;

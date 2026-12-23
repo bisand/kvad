@@ -80,6 +80,7 @@ mod training;
 mod tuning;
 mod users;
 mod videos;
+mod voice;
 
 use axum::Router;
 use std::net::SocketAddr;

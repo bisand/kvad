@@ -220,7 +220,7 @@ pub const ENDPOINTS: &[Endpoint] = &[
         query: &[
             ("q", true, "What to search for."),
             ("limit", false, "1 to 100, default 40."),
-            ("kind", false, "text, speech, image or video; default text."),
+            ("kind", false, "text, speech, image, video or voice; default text."),
         ],
         body: None, produces: JSON, events: &[],
     },
@@ -696,6 +696,46 @@ pub const ENDPOINTS: &[Endpoint] = &[
     },
 
     // -- Speech -------------------------------------------------------------
+    Endpoint {
+        method: "post", path: "/v1/audio/speech", tag: "Speech", access: Access::SignedIn,
+        summary: "Read a text aloud (OpenAI-compatible)",
+        description: "OpenAI's request: `input`, the text, 4096 characters at most, and \
+                      `model`, a text-to-speech model — `openbmb/VoxCPM2` — named as any \
+                      other model is, and loaded if it is not in memory and fits. The \
+                      answer is the recording, 48 kHz mono.\n\n\
+                      The model has no named voices, so `voice` is left out or \
+                      `default`, and OpenAI's names are refused. `instructions` \
+                      describes the voice in words, in any language: `A gruff middle-aged \
+                      woman, a shipwright, short of patience`. With nothing said, the \
+                      model picks a voice, another for every seed. The same description \
+                      is the same kind of voice each time and not the same person.\n\n\
+                      kvad's own: `reference`, a recording of the voice to speak in, as a \
+                      `data:` URL, up to 60 seconds and best at 5 to 15. That is how a \
+                      voice stays the same from text to text. With `reference_text`, what \
+                      is said in it word for word, the model goes on from the recording, \
+                      which is the closest likeness; `instructions` cannot be given with \
+                      it. Without it, `instructions` is the manner to speak in. A WAV is \
+                      read as it is; anything else takes the server's `ffmpeg`. Use only a \
+                      voice you have the right to use.\n\n\
+                      `seed` makes the same recording again; `steps`, 10 unless given, is \
+                      the diffusion steps for each 160 ms, and `guidance_scale`, 2 unless \
+                      given, how hard they are pushed towards the text.\n\n\
+                      `response_format` is `wav` (the default) or `pcm`, OpenAI's: 16-bit \
+                      little-endian mono at 24 kHz. mp3, opus, aac and flac are refused, \
+                      for want of an encoder, and so is any `speed` but 1. The response \
+                      carries `x-kvad-seed`, and `x-kvad-finished`: `false` when the model \
+                      did not end the text by itself, in four tries, and the recording is \
+                      worth hearing before it is used. Nothing is kept. It runs on the \
+                      GPU only.",
+        query: &[],
+        body: Some(Body {
+            content_type: "application/json",
+            description: "`{ input, model?, instructions?, reference?, reference_text?, seed?, \
+                          steps?, guidance_scale?, response_format?, voice?, speed? }`",
+        }),
+        produces: "audio/wav, or audio/pcm",
+        events: &[],
+    },
     Endpoint {
         method: "post", path: "/v1/audio/transcriptions", tag: "Speech", access: Access::SignedIn,
         summary: "Write down what is said in a recording (OpenAI-compatible)",
@@ -1453,7 +1493,7 @@ const TAGS: &[(&str, &str)] = &[
     ("Chat", "Generating, and the conversations kept around it."),
     ("Images", "Text to image, and the pictures kept afterwards."),
     ("Videos", "Text to video, as jobs that run on the server, and the videos kept afterwards."),
-    ("Speech", "Speech to text, with a Whisper."),
+    ("Speech", "Speech to text, with a Whisper, and text to speech, with VoxCPM2."),
     ("Playground", "The model without the conversation: raw completion, the \
                     tokeniser, and the choice behind each token."),
     ("Training", "Starting runs on this machine's own cores."),
@@ -1552,6 +1592,7 @@ mod tests {
         ("images.rs", include_str!("images.rs")),
         ("videos.rs", include_str!("videos.rs")),
         ("speech.rs", include_str!("speech.rs")),
+        ("voice.rs", include_str!("voice.rs")),
         ("realtime.rs", include_str!("realtime.rs")),
         ("takes.rs", include_str!("takes.rs")),
         ("settings.rs", include_str!("settings.rs")),

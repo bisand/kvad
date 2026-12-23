@@ -171,31 +171,38 @@ impl Asked {
     }
 }
 
+/// A recording sent as `what`, as 16 kHz mono samples; a refusal says `what`
+/// is wrong with it.
+pub(crate) async fn samples(name: String, bytes: Vec<u8>, what: &'static str) -> Result<Vec<f32>, Fail> {
+    let ffmpeg = crate::videos::ffmpeg();
+    let audio = blocking_or(move || {
+        kvad::speech::audio::from_bytes(&bytes, &name, ffmpeg.as_deref()).map_err(|e| match ffmpeg {
+            None => Fail::bad(format!(
+                "{what}: only a WAV is read without ffmpeg, and this server has none; `[videos] ffmpeg` in kvad.toml"
+            )),
+            // ffmpeg's own words name the file it was given, which is a path
+            // on this machine: they go to the log, not the client.
+            Some(_) => {
+                tracing::info!("a recording refused: {e}");
+                Fail::bad(format!("{what} is not a recording this server can read: try WAV, MP3, M4A, FLAC, OGG or a video's sound"))
+            }
+        })
+    })
+    .await?;
+    match audio.is_empty() {
+        true => Err(Fail::bad(format!("{what} has no sound in it"))),
+        false => Ok(audio),
+    }
+}
+
 async fn listen(who: Identity, headers: &HeaderMap, state: State, body: &[u8], task: Task) -> Result<Response, Fail> {
     let asked = Asked::read(&Fields::read(headers, body)?, task)?;
 
     // Decoded before the model is found, which may mean loaded: a file that
     // is not a recording is a 400 now, and not after gigabytes of Whisper
     // have been read in to listen to it.
-    let ffmpeg = crate::videos::ffmpeg();
     let (name, bytes) = asked.file;
-    let audio = blocking_or(move || {
-        kvad::speech::audio::from_bytes(&bytes, &name, ffmpeg.as_deref()).map_err(|e| match ffmpeg {
-            None => Fail::bad(
-                "file: only a WAV is read without ffmpeg, and this server has none; `[videos] ffmpeg` in kvad.toml",
-            ),
-            // ffmpeg's own words name the file it was given, which is a path
-            // on this machine: they go to the log, not the client.
-            Some(_) => {
-                tracing::info!("a recording refused: {e}");
-                Fail::bad("file is not a recording this server can read: try WAV, MP3, M4A, FLAC, OGG or a video's sound")
-            }
-        })
-    })
-    .await?;
-    if audio.is_empty() {
-        return Err(Fail::bad("file has no sound in it"));
-    }
+    let audio = samples(name, bytes, "file").await?;
     let resident = crate::openai::resident_for(&state, asked.model.as_deref(), Kind::Speech).await?;
     let diarizer = match asked.diarize {
         true => Some(blocking_or(diarizer).await?),

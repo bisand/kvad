@@ -564,7 +564,7 @@ impl GpuLlama {
 /// The one place a sequence's cache is written, shared by the pass over one
 /// sequence's positions and the pass over several sequences' next position.
 #[allow(clippy::too_many_arguments)]
-fn split(
+pub(crate) fn split(
     qkv: &Tensor,
     heads: &fused::Heads,
     cos: &Tensor,

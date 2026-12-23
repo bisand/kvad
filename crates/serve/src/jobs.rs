@@ -459,6 +459,7 @@ pub fn pull(jobs: &Arc<Jobs>, repo: String, owner: Option<i64>, dev: bool) -> Re
             false => crate::engine::pull_pipeline(&repo, &mut progress, &watch).and_then(|pipeline| match pipeline {
                 true => Ok(()),
                 false if kvad::speech::nemotron::Nemotron::pull(&repo, &watch)? => Ok(()),
+                false if kvad::voice::pull(&repo, &watch)? => Ok(()),
                 false => kvad::weights::pull_watched(&repo, &mut progress, &watch).map(|_| ()).or_else(|e| match kvad::checkpoint::candidates(&repo) {
                     // Checkpoint files and nothing else: the checkpoint's pull
                     // says which, or why none is one.

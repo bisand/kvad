@@ -677,7 +677,7 @@ impl GpuQwen35 {
                         // family's own prefix.
                         Some(src) => {
                             let prefix = format!("{}layers.{i}.mlp", family.prefix());
-                            Mlp::Hosted(Box::new(Hosted::load(src, &mlp, &prefix, router, layout.shared)?))
+                            Mlp::Hosted(Box::new(Hosted::load(src, &ld, &mlp, &prefix, e, expert, router, layout.shared)?))
                         }
                         None => Mlp::Moe(Box::new(Moe::load(&ld, &mlp, e, expert, router, layout.shared)?)),
                     },
@@ -1671,6 +1671,49 @@ mod tests {
                 assert!(worst < 1e-3 * scale, "{where_}, position {i} in one pass: off by {worst} (scale {scale})");
             }
         }
+    }
+
+    /// Qwen3-Next, whose shared expert is gated, with its routed experts run
+    /// from the cache's slots: each layer gives what the CPU engine does from
+    /// the same q8 file, to within what their kernels round.
+    #[test]
+    fn a_mixture_run_from_the_caches_slots_agrees_with_the_cpu_engine() {
+        use kvad::qcache::Source;
+        let Ok(dev) = Device::new_metal(0) else { return };
+        let (spec, path) = tiny_of(Family::Next, "slots");
+        let files = [path.clone()];
+        let load = |slots: bool| {
+            let mapped = crate::model::tests::slotted(&spec, &files, kvad::quant::Precision::Q8, &dev, 4);
+            let resident = mapped.experts().unwrap();
+            if !slots {
+                // The same file and cache size, in memory of the cache's own.
+                let plain = kvad::qcache::Mapped::open(
+                    &path.with_extension("Q8.nq"), "test/slots", &files, &spec, kvad::quant::Precision::Q8).unwrap().unwrap();
+                assert!(plain.hold_experts(4, 2).unwrap());
+                let resident = plain.experts().unwrap();
+                let vault = Vault::hosting(Box::new(plain));
+                return (GpuQwen35::load(&files, spec.clone(), DType::F32, Some(GgmlDType::Q8_0), dev.clone(), &vault).unwrap(), resident);
+            }
+            let vault = Vault::hosting(Box::new(mapped));
+            (GpuQwen35::load(&files, spec.clone(), DType::F32, Some(GgmlDType::Q8_0), dev.clone(), &vault).unwrap(), resident)
+        };
+        let ((ours, resident), (theirs, _)) = (load(true), load(false));
+        // Layer by layer on one input, not whole models: these weights are
+        // random, and where two experts nearly tie a rounding picks the other
+        // one, which moved the logits by up to 61% in a quarter of the tokens.
+        for (l, (a, b)) in ours.blocks.iter().zip(&theirs.blocks).enumerate() {
+            for i in 0..8 {
+                let h: Vec<f32> = (0..64).map(|j| (((i * 64 + j) * 37 % 101) as f32 / 50.0 - 1.0) * 0.5).collect();
+                let h = Tensor::from_vec(h, (1, 64), &dev).unwrap();
+                let run = |mlp: &Mlp| mlp.forward(&h, 1, 64).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                let off = relative(&run(&a.mlp), &run(&b.mlp));
+                assert!(off < 0.05, "layer {l}, row {i}: {:.2}% off", off * 100.0);
+            }
+        }
+        assert!(resident.stats().1 > 0, "nothing was read into the slots");
+        assert_eq!(resident.fallbacks(), 0, "experts ran from the mapping");
+        let _ = std::fs::remove_file(path.with_extension("Q8.nq"));
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// q8 the way the published model has to run: the experts left on the

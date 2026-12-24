@@ -499,6 +499,8 @@ struct Slots {
     bytes: u64,
     /// Of `bytes`, those read ahead on a guess.
     ahead: u64,
+    /// Where the slabs' memory comes from, when it is not their own.
+    lender: Option<crate::qcache::Lender>,
 }
 
 impl Resident {
@@ -575,11 +577,27 @@ impl Resident {
                 slabs: (0..slots).map(|_| std::sync::Arc::new(crate::qcache::Slab::new())).collect(),
                 bytes: 0,
                 ahead: 0,
+                lender: None,
             }),
             store,
             fetcher,
             fallbacks: std::sync::atomic::AtomicU64::new(0),
         }))
+    }
+
+    /// Take the slabs' memory from `lender` from now on: a GPU's buffers, so
+    /// that it can run an expert where the disk put it. Empties the cache.
+    pub fn borrow_from(&self, lender: crate::qcache::Lender) {
+        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let n = slots.lru.capacity();
+        slots.lru = Cache::new(n);
+        slots.slabs = (0..n).map(|_| std::sync::Arc::new(crate::qcache::Slab::from_lender(Some(lender.clone())))).collect();
+        slots.lender = Some(lender);
+    }
+
+    /// Whether [`Resident::borrow_from`] was called.
+    pub fn borrows(&self) -> bool {
+        self.slots.lock().unwrap_or_else(|p| p.into_inner()).lender.is_some()
     }
 
     /// Note an expert that ran from the mapping after all.
@@ -651,14 +669,14 @@ impl Resident {
                 for &(slot, extent) in &misses {
                     want[slot] = Some(extent);
                 }
-                let Slots { slabs, bytes, .. } = &mut *slots;
+                let Slots { slabs, bytes, lender, .. } = &mut *slots;
                 let mut jobs: Vec<(Extent, &mut [u8])> = Vec::with_capacity(misses.len());
                 for (slab, want) in slabs.iter_mut().zip(want) {
                     let Some(extent) = want else { continue };
                     // A view outliving its expert would be a bug in `Moe::run`;
                     // a fresh slab keeps it from also being a wrong answer.
                     if std::sync::Arc::get_mut(slab).is_none() {
-                        *slab = std::sync::Arc::new(crate::qcache::Slab::new());
+                        *slab = std::sync::Arc::new(crate::qcache::Slab::from_lender(lender.clone()));
                     }
                     let slab = std::sync::Arc::get_mut(slab).ok_or("expert cache: slab is shared")?;
                     slab.reserve(extent.aligned().1);
@@ -680,7 +698,7 @@ impl Resident {
                     let slot = slots.lru.slot(key).ok_or("expert cache: a key has no slot")?;
                     let mut slab = std::mem::replace(&mut slots.slabs[slot], std::sync::Arc::new(crate::qcache::Slab::new()));
                     if std::sync::Arc::get_mut(&mut slab).is_none() {
-                        slab = std::sync::Arc::new(crate::qcache::Slab::new());
+                        slab = std::sync::Arc::new(crate::qcache::Slab::from_lender(slots.lender.clone()));
                     }
                     std::sync::Arc::get_mut(&mut slab).ok_or("expert cache: slab is shared")?.reserve(extent.aligned().1);
                     early.push((key, slot, extent, slab));

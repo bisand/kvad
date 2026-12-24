@@ -161,41 +161,80 @@ pub enum Store<T: Plain> {
     },
 }
 
+/// Memory a [`Slab`] can be made of besides its own: a GPU's buffer, which a
+/// backend can then run an expert out of where it was read.
+///
+/// # Safety
+///
+/// `span` is the same `(start, bytes)` for as long as the value lives, the
+/// start aligned to eight bytes, all of it readable, writable and initialised,
+/// and nobody writes it but the slab.
+pub unsafe trait Backing: Send + Sync {
+    fn span(&self) -> (*mut u8, usize);
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Makes a [`Backing`] of at least so many bytes, or `None` if it cannot.
+pub type Lender = Arc<dyn Fn(usize) -> Option<Box<dyn Backing>> + Send + Sync>;
+
 /// Memory an expert is read into, aligned for any [`Plain`] type.
 ///
 /// A `Vec<u8>` promises one byte of alignment and the scales inside it are
 /// `f32`s. Backing it with `u64`s promises eight, and every array the cache
 /// holds sits at a multiple of 64 from the page the read began on.
-pub struct Slab(Vec<u64>);
+#[derive(Default)]
+pub struct Slab {
+    own: Vec<u64>,
+    lent: Option<Box<dyn Backing>>,
+    lender: Option<Lender>,
+}
 
 impl Slab {
     pub fn new() -> Slab {
-        Slab(Vec::new())
+        Slab::default()
     }
 
-    /// At least `n` bytes of room, keeping what fits.
+    /// A slab whose memory comes from `lender`, or is its own when that has
+    /// none to give.
+    pub fn from_lender(lender: Option<Lender>) -> Slab {
+        Slab { lender, ..Slab::default() }
+    }
+
+    /// At least `n` bytes of room. What was in it may be gone.
     pub fn reserve(&mut self, n: usize) {
-        let words = n.div_ceil(8);
-        if self.0.len() < words {
-            self.0.resize(words, 0);
+        if self.bytes().len() >= n {
+            return;
         }
+        self.lent = self.lender.as_ref().and_then(|lend| lend(n)).filter(|b| b.span().1 >= n);
+        self.own = match self.lent {
+            Some(_) => Vec::new(),
+            None => vec![0; n.div_ceil(8)],
+        };
+    }
+
+    /// What this is made of, if it is not its own memory.
+    pub fn backing(&self) -> Option<&dyn Backing> {
+        self.lent.as_deref()
     }
 
     pub fn bytes(&self) -> &[u8] {
-        // SAFETY: a `u64` is eight bytes with no padding.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr() as *const u8, self.0.len() * 8) }
+        let (start, len) = match &self.lent {
+            Some(b) => b.span(),
+            None => (self.own.as_ptr() as *mut u8, self.own.len() * 8),
+        };
+        // SAFETY: a `u64` is eight bytes with no padding, and `Backing`
+        // promises the same of its span.
+        unsafe { std::slice::from_raw_parts(start, len) }
     }
 
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `u64` has no invalid bit patterns and no padding, so any
+        let (start, len) = match &self.lent {
+            Some(b) => b.span(),
+            None => (self.own.as_mut_ptr() as *mut u8, self.own.len() * 8),
+        };
+        // SAFETY: as `bytes`, and `u64` has no invalid bit patterns, so any
         // bytes written through this are a valid `u64` afterwards.
-        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr() as *mut u8, self.0.len() * 8) }
-    }
-}
-
-impl Default for Slab {
-    fn default() -> Slab {
-        Slab::new()
+        unsafe { std::slice::from_raw_parts_mut(start, len) }
     }
 }
 
@@ -234,6 +273,15 @@ impl<T: Plain> Store<T> {
         // pages that also lie inside it, and `madvise` reads nothing.
         unsafe {
             libc::madvise(base as *mut libc::c_void, end - base, libc::MADV_WILLNEED);
+        }
+    }
+
+    /// The slab this array is a window onto, if it is one, and where in it
+    /// the array begins, in bytes.
+    pub fn slab(&self) -> Option<(&Arc<Slab>, usize)> {
+        match self {
+            Store::Slab { slab, off, .. } => Some((slab, *off)),
+            _ => None,
         }
     }
 

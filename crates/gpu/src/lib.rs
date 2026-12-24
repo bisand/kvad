@@ -64,6 +64,7 @@ mod mpp_neighbourhood;
 pub mod prof;
 pub mod qwen3_5;
 pub mod qcache;
+mod slots;
 pub mod speech;
 mod uncached;
 pub mod video;

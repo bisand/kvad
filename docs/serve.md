@@ -396,8 +396,12 @@ v0.36.0, a 43-token prompt and 400 greedy tokens, and a 783-token prompt and
 This one is a quantisation trade, and only the speed was measured. **Stream at
 q8**, beside Load on the Models page, makes the other choice for a mixture
 (`--backend gpu-q8-streamed` on the command line). It streams on the GPU,
-which reads a prompt four times as fast as the CPU and writes 15% slower; a
-chat sends the whole conversation each turn, so reading is most of the wait.
+which reads a prompt four times as fast as the CPU and, in this table, writes
+15% slower; a chat sends the whole conversation each turn, so reading is most
+of the wait. The table is from before the GPU ran a reply's experts out of the
+expert cache, which made Qwen3-30B-A3B write 35–39% faster at q8 (see
+[gpu.md](gpu.md#run-where-the-disk-put-them)); this model has not been timed
+since.
 Where the GPU cannot stream the architecture, it streams on the CPU. The GPU
 reads the experts from the CPU's q8 cache file, so the first streamed load of
 a model writes that file, which takes minutes. A model too big even at q4

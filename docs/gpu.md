@@ -318,6 +318,36 @@ of 8: routing is too even to pin much across topics (see
 load, so a server whose conversations change topic will see less. The numbers
 are in [`ffn.rs`](../crates/gpu/src/ffn.rs)'s `Hosted`.
 
+### Run where the disk put them
+
+With an expert cache, the GPU runs all of a decode token's experts: the cache's
+slots are Metal buffers, the disk reads land in them, and two kernels multiply
+from there, q8 or q4, with nothing copied. A model larger than memory has that
+cache by itself; set `KVAD_EXPERT_CACHE` for one that fits. Prompts are read as
+before. `KVAD_GPU_EXPERT_SLOTS=0` leaves the experts to the CPU, and so does
+`KVAD_GPU_HOT_EXPERTS` at q4.
+
+Qwen3-30B-A3B on an M5 Pro, 384 tokens of this repository's README fed one at
+a time so that both ways route alike (`examples/expert_slots_text`), two or
+three interleaved rounds:
+
+| | hits | experts on the CPU | from the slots |
+|---|---|---|---|
+| q8, 12 GB cache | 86.9% | 12.2 tok/s | 16.9 tok/s |
+| q8, 16 GB cache | 92.9% | 15.9 tok/s | 21.5 tok/s |
+| q4, 8 GB cache | 91.2% | 17.4 tok/s | 26.8 tok/s |
+
+Both predict the text equally well: 2.718 and 2.717 nats a token at q8, 2.756
+and 2.749 at q4. A greedy reply still differs after a few dozen tokens: the
+two round differently, and where two experts nearly tie that picks another.
+With nearly every expert in the cache, a layer costs what it does with the
+whole model on the GPU (`examples/expert_slots`, random weights: 824 µs against
+848 at q8, 690 against 698 at q4). Qwen3-Next and Qwen4 mixtures have not been
+timed.
+
+[`slots.rs`](../crates/gpu/src/slots.rs) says why a slot is never refilled
+while the GPU reads it.
+
 ## The seam that cannot rewind
 
 `truncate` returns a number now, and the number is the interesting part.

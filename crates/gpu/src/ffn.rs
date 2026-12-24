@@ -253,6 +253,10 @@ impl Moe {
 /// at, so from [`ON_DEVICE_ROWS`] rows the experts are lent to it, read through
 /// the same cache and dropped again once they have run.
 ///
+/// So is a decode token when there is an expert cache on Metal: the device
+/// runs its experts from the cache's own memory ([`crate::slots`]). What
+/// follows is the path without one, or with `KVAD_GPU_EXPERT_SLOTS=0`.
+///
 /// # Where a decode token goes, and what could overlap
 ///
 /// Qwen3-30B-A3B at q4 on an M5 Pro, experts page-cached, timed inside
@@ -316,6 +320,11 @@ impl Moe {
 pub(crate) struct Hosted {
     mlp: kvad::model::ffn::Mlp,
     hot: std::sync::Mutex<Hot>,
+    /// Whether the expert cache's slabs are the device's to read, so that it
+    /// runs a decode token's experts ([`crate::slots`]).
+    slots: bool,
+    /// The device's own copy of the shared expert, for those tokens.
+    shared: Option<SharedExpert>,
 }
 
 /// The experts of one layer kept on the device: see [`hot_experts`].
@@ -330,14 +339,30 @@ pub(crate) struct Hot {
 }
 
 impl Hosted {
-    pub(crate) fn load(src: &dyn kvad::qcache::Source, vb: &Reader<'_>, prefix: &str, router: &Router, shared: Shared) -> Res<Self> {
+    /// `width` is a routed expert's, as [`Moe::load`]'s is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load(
+        src: &dyn kvad::qcache::Source,
+        ld: &Loader,
+        vb: &Reader<'_>,
+        prefix: &str,
+        e: usize,
+        width: usize,
+        router: &Router,
+        shared: Shared,
+    ) -> Res<Self> {
+        let slots = src.experts().is_some_and(|r| r.borrows());
+        let on_device = match slots {
+            true => SharedExpert::load(ld, vb, e, width, shared)?,
+            false => None,
+        };
         // Everything under `mlp` is the CPU engine's now, and the guard
         // against unread weights should hear that from here.
         for part in ["gate", "experts", "shared_expert"] {
             vb.skip_under(part);
         }
         let moe = kvad::model::ffn::Moe::load(src, prefix, router, shared)?;
-        Ok(Hosted { mlp: kvad::model::ffn::Mlp::Moe(Box::new(moe)), hot: Default::default() })
+        Ok(Hosted { mlp: kvad::model::ffn::Mlp::Moe(Box::new(moe)), hot: Default::default(), slots, shared: on_device })
     }
 
     fn forward(&self, h: &Tensor, m: usize, e: usize) -> Res<Tensor> {
@@ -346,6 +371,12 @@ impl Hosted {
         let lendable = moe.shared.is_none() && lendable(&moe.experts[0]);
         let prompt = m >= ON_DEVICE_ROWS && lendable && prompt_on_device();
         let keep = if lendable { hot_experts() } else { 0 };
+        // A hot set was asked for by name, so it goes before the slots.
+        if m == 1 && self.slots && keep == 0 {
+            if let Some(y) = self.in_slots(moe, &xs, h)? {
+                return Ok(y);
+            }
+        }
         if !prompt && keep == 0 {
             return self.on_host(&xs, h, m, e);
         }
@@ -358,6 +389,18 @@ impl Hosted {
             return on_device(moe, &by_expert, h, m, e);
         }
         mixed(moe, hot.kept.as_deref().unwrap_or(&[]), &by_expert, &xs, h, m, e)
+    }
+
+    /// One token's experts on the device, from the cache's own slabs, or
+    /// `None` where they are not in slabs it can read.
+    fn in_slots(&self, moe: &kvad::model::ffn::Moe, xs: &[f32], h: &Tensor) -> Res<Option<Tensor>> {
+        let by_expert = kvad::model::in_shared_pool(|| moe.routed(xs, 1));
+        let picks: Vec<(usize, f32)> = by_expert.iter().enumerate().filter_map(|(x, p)| Some((x, p.first()?.1))).collect();
+        let Some(routed) = crate::slots::run(moe, &picks, h)? else { return Ok(None) };
+        Ok(Some(match &self.shared {
+            Some(shared) => (shared.forward(h)? + routed)?,
+            None => routed,
+        }))
     }
 
     /// Every expert on the CPU, as the engine runs them.
@@ -569,12 +612,13 @@ impl Mlp {
         }
     }
 
-    /// On the device, which a hosted layer is not.
+    /// On the device, which a hosted layer's routed experts are not counted
+    /// as: they are the expert cache's.
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Mlp::Dense(f) => f.bytes(),
             Mlp::Moe(moe) => moe.bytes(),
-            Mlp::Hosted(_) => 0,
+            Mlp::Hosted(moe) => moe.shared.as_ref().map_or(0, SharedExpert::bytes),
         }
     }
 }

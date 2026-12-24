@@ -159,7 +159,7 @@ fn read_blocks(
                     Some(src) => {
                         // The CPU engine's name for it, which has no `model.`.
                         let prefix = format!("layers.{i}.mlp");
-                        Mlp::Hosted(Box::new(Hosted::load(src, &mlp, &prefix, router, layout.shared)?))
+                        Mlp::Hosted(Box::new(Hosted::load(src, ld, &mlp, &prefix, e, expert_width, router, layout.shared)?))
                     }
                     None => Mlp::Moe(Box::new(Moe::load(ld, &mlp, e, expert_width, router, layout.shared)?)),
                 },
@@ -1013,7 +1013,7 @@ fn read_session(
     // questions are answered by the load: a file is only whole once every
     // weight has been through it, and a mapped file is only known to be
     // missing something once the architecture has finished asking.
-    let mut cache = match hosted_experts(repo, paths, spec, quant, host)? {
+    let mut cache = match hosted_experts(repo, paths, spec, quant, host, &device)? {
         Some(source) => {
             progress("routed experts on the host, read through the expert cache");
             Vault::hosting(source)
@@ -1062,6 +1062,7 @@ fn hosted_experts(
     spec: &Spec,
     quant: Option<GgmlDType>,
     host: bool,
+    device: &Device,
 ) -> Res<Option<Box<dyn kvad::qcache::Source>>> {
     use kvad::quant::Precision;
     if !host {
@@ -1079,7 +1080,20 @@ fn hosted_experts(
     let mapped = kvad::qcache::Mapped::open(&path, repo, paths, spec, precision)?.ok_or_else(|| {
         format!("no CPU {name} cache for {repo}: run `kvad run --local --quant {name} --model {repo}` once")
     })?;
+    lend_slots(&mapped, device);
     Ok(Some(Box::new(mapped)))
+}
+
+/// Give this file's expert cache, if it has one, memory the device can run
+/// experts from: see [`crate::slots`].
+fn lend_slots(mapped: &kvad::qcache::Mapped, device: &Device) {
+    use kvad::qcache::Source;
+    if !crate::slots::wanted() {
+        return;
+    }
+    if let (Some(resident), Some(lender)) = (mapped.experts(), crate::slots::lender(device)) {
+        resident.borrow_from(lender);
+    }
 }
 
 /// The architectures this backend has an implementation for, by the id the
@@ -2447,6 +2461,88 @@ pub(crate) mod tests {
             }
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A token's experts run by the GPU from the cache's own slabs, against
+    /// the same codes multiplied out in f64. Two slots for the token's two
+    /// experts of four, so every token refills slabs the last one ran from.
+    #[test]
+    fn experts_run_from_the_caches_slots_are_the_weights_multiplied_out() {
+        use kvad::qcache::Source;
+        use kvad::quant::{Parts, Precision, Weight, BLOCK};
+
+        let Ok(dev) = Device::new_metal(0) else { return };
+        let times = |w: &Weight, x: &[f64]| -> Vec<f64> {
+            let at = |i: usize| match w.parts() {
+                Parts::Q8 { scales, qs } => f64::from(scales[i / BLOCK]) * f64::from(qs[i]),
+                Parts::Q4 { scales, qs } => {
+                    let (b, j) = (i / BLOCK, i % BLOCK);
+                    let byte = qs[b * BLOCK / 2 + j % (BLOCK / 2)];
+                    let code = if j < BLOCK / 2 { byte & 15 } else { byte >> 4 };
+                    f64::from(scales[b]) * (f64::from(code) - 8.0)
+                }
+                _ => panic!("not quantised"),
+            };
+            (0..w.rows()).map(|r| (0..w.cols()).map(|c| at(r * w.cols() + c) * x[c]).sum()).collect()
+        };
+
+        let (spec, path) = moe_checkpoint("slots");
+        let (files, router, e) = ([path.clone()], Router::read(&spec.config).unwrap(), spec.n_embd);
+        for precision in [Precision::Q8, Precision::Q4] {
+            let mapped = slotted(&spec, &files, precision, &dev, 2);
+            let moe = kvad::model::ffn::Moe::load(&mapped, "layers.1.mlp", &router, kvad::model::ffn::Shared::None).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for i in 0..40 {
+                let x: Vec<f32> = (0..e).map(|j| (((i * e + j) * 37 % 101) as f32 / 50.0 - 1.0) * 0.5).collect();
+                let picks: Vec<(usize, f32)> =
+                    moe.routed(&x, 1).iter().enumerate().filter_map(|(n, p)| Some((n, p.first()?.1))).collect();
+                seen.extend(picks.iter().map(|p| p.0));
+                let mut want = vec![0f64; e];
+                for &(n, weight) in &picks {
+                    let [gate, up, down] = moe.experts[n].weights();
+                    let wide: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+                    let (g, u) = (times(gate, &wide), times(up, &wide));
+                    let hidden: Vec<f64> = g.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+                    for (w, y) in want.iter_mut().zip(times(down, &hidden)) {
+                        *w += f64::from(weight) * y;
+                    }
+                }
+                let h = Tensor::from_slice(&x, (1, e), &dev).unwrap();
+                let got = crate::slots::run(&moe, &picks, &h).unwrap().expect("run from the slots");
+                let got = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                let scale = want.iter().fold(0f64, |a, v| a.max(v.abs()));
+                let worst = got.iter().zip(&want).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max);
+                assert!(scale > 0.0 && worst < 1e-5 * scale, "{precision:?}, row {i}: off by {worst} of {scale}");
+            }
+            let resident = mapped.experts().unwrap();
+            assert!(seen.len() > 2 && resident.stats().1 > 2, "nothing was evicted");
+            assert_eq!(resident.fallbacks(), 0, "experts ran from the mapping");
+            let _ = std::fs::remove_file(path.with_extension(format!("{precision:?}.nq")));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The CPU engine's cache file for this checkpoint, its experts read into
+    /// `slots` slabs of the device's. The file, `files[0]` with the extension
+    /// `{precision:?}.nq`, is the caller's to remove.
+    pub(crate) fn slotted(
+        spec: &Spec,
+        files: &[std::path::PathBuf],
+        precision: kvad::quant::Precision,
+        dev: &Device,
+        slots: usize,
+    ) -> kvad::qcache::Mapped {
+        use kvad::qcache::Source;
+        let file = files[0].with_extension(format!("{precision:?}.nq"));
+        let ckpt = kvad::weights::Checkpoint::open(files).unwrap();
+        let mut live = kvad::qcache::Live::new(&ckpt, precision);
+        live.record_to(&file).unwrap();
+        spec.arch.load_from(&live, spec.clone(), &kvad::model::Shard::whole(spec)).unwrap();
+        live.finish("test/slots", files, spec).unwrap().expect("a cache file");
+        let mapped = kvad::qcache::Mapped::open(&file, "test/slots", files, spec, precision).unwrap().expect("the file just written");
+        assert!(mapped.hold_experts(slots, 2).unwrap());
+        mapped.experts().unwrap().borrow_from(crate::slots::lender(dev).expect("Metal lends"));
+        mapped
     }
 
     /// Some experts kept on the device, the rest run on the host: the same

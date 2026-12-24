@@ -151,5 +151,5 @@ precision: 25 of 25, with another process at the GPU meanwhile.
   came out as three. Nothing in the answer tells. A line or a paragraph at a
   time is what it is good at.
 - 4096 characters of text, OpenAI's limit, and 60 seconds of clip.
-- No streaming, no mp3, no LoRA for a voice, and no page for it in the web UI
-  or the phone app.
+- No streaming, no mp3, no LoRA for a voice, and no page for it in the phone
+  app. The web UI's is Text to speech, which has no seed, steps or guidance.

@@ -5,7 +5,7 @@
   import { SUGGESTED } from "../suggested.js";
   import { auth } from "../auth.svelte.js";
 
-  /** `chat`, `image`, `video` or `speech`. `open`: start unfolded. */
+  /** `chat`, `image`, `video`, `speech` or `voice`. `open`: start unfolded. */
   let { kind, open = false } = $props();
 
   const onDisk = (repo) => models.all.some((m) => m.id === repo);

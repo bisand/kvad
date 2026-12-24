@@ -559,6 +559,7 @@
       <select class="select join-item w-32" bind:value={kind} aria-label="Kind of model">
         <option value="text">Text</option>
         <option value="speech">Speech</option>
+        <option value="voice">Voice</option>
         <option value="image">Image</option>
         <option value="video">Video</option>
       </select>

@@ -62,6 +62,13 @@ export const PAGES = [
     icon: "M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM19 11a7 7 0 0 1-14 0M12 18v3M8 21h8",
   },
   {
+    path: "/speak",
+    label: "Text to speech",
+    phase: null,
+    blurb: "A text read aloud, in a voice described in words or taken from a recording.",
+    icon: "M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
+  },
+  {
     path: "/training",
     label: "Training",
     phase: null,

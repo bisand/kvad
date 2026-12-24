@@ -45,7 +45,8 @@ heard as others, and `num_speakers` over eight is refused
 `/v1/audio/speech` is OpenAI's text to speech, for VoxCPM2 on the GPU: a text
 in, a WAV out, in a voice described in `instructions` or taken from a
 recording in `reference`, with a seed that makes the same recording again
-(`docs/voice-plan.md`). `kvad speak` is the command for it.
+(`docs/voice-plan.md`). `kvad speak` is the command for it, and Text to speech
+the page.
 `/v1/realtime?intent=transcription` is OpenAI's Realtime WebSocket for a
 transcription session: audio up while somebody speaks, settled words and a
 replaceable partial down, about half a second behind the voice on a small

@@ -31,4 +31,7 @@ export const SUGGESTED = {
     { repo: "openai/whisper-small", bytes: 1.0 * GB, note: "Good enough for live transcription." },
     { repo: "NbAiLab/nb-whisper-small", bytes: 1.0 * GB, note: "Whisper small, trained further on Norwegian." },
   ],
+  voice: [
+    { repo: "openbmb/VoxCPM2", bytes: 5.0 * GB, note: "Reads text aloud, Norwegian included, in a voice you describe." },
+  ],
 };

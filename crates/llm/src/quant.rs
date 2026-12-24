@@ -319,6 +319,17 @@ impl Weight {
         Some(Weight { rows: self.rows, cols: self.cols, data })
     }
 
+    /// For a weight [`Weight::rebased`] onto a slab: the slab, and where in it
+    /// its scales and its codes begin, in bytes. `None` for any other.
+    pub fn in_slab(&self) -> Option<(&std::sync::Arc<crate::qcache::Slab>, usize, usize)> {
+        let ((slab, scales), (_, qs)) = match &self.data {
+            Data::Q8 { scales, qs } => (scales.slab()?, qs.slab()?),
+            Data::Q4 { scales, qs } => (scales.slab()?, qs.slab()?),
+            Data::F32(_) | Data::Bits(_) => return None,
+        };
+        Some((slab, scales, qs))
+    }
+
     /// Start reading this weight's bytes, if it is mapped from a file. See
     /// [`crate::qcache::Store::will_need`].
     pub fn will_need(&self) {
